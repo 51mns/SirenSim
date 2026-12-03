@@ -116,7 +116,8 @@ function showSettings() {
 
   // それ以外は詳細設定にまとめる（閉じた状態）
   const more = el('details', { class: 'more' });
-  more.append(el('summary', {}, '詳細設定'));
+  const changed = changedAdvanced();
+  more.append(el('summary', {}, changed.length ? `詳細設定（変更中: ${changed.join('・')}）` : '詳細設定'));
   const g = el('div', { class: 'grid' });
   const c1 = el('div', { class: 'card' }); c1.append(el('h2', {}, '車内'));
   c1.append(row('自車速度', slider(20, 60, 5, () => settings.ownSpeedKmh, (v) => (settings.ownSpeedKmh = v), 'km/h')));
@@ -164,6 +165,24 @@ function showSettings() {
     'サイレン音はプログラムで合成しています（ピー 960Hz／ポー 770Hz）。物理モデルの多くは仮定値で、実測データで置き換えられるようにしています。'
     + ' <a href="https://github.com/51mns/SirenSim">ソースコード（GitHub）</a>'));
   app.append(page);
+}
+
+/** 既定値から変えている詳細設定（スタート画面で隠れていても気づけるように） */
+function changedAdvanced(): string[] {
+  const d = DEFAULT_SETTINGS, st = settings, out: string[] = [];
+  const lv: Record<string, string> = { off: 'OFF', low: '小', mid: '中', high: '大' };
+  if (st.ownSpeedKmh !== d.ownSpeedKmh) out.push(`自車${st.ownSpeedKmh}km/h`);
+  if (st.ambulanceSpeedKmh !== d.ambulanceSpeedKmh) out.push(`救急車${st.ambulanceSpeedKmh}km/h`);
+  if (st.direction !== d.direction) out.push(`方向: ${DIRECTION_LABEL[st.direction as keyof typeof DIRECTION_LABEL]}のみ`);
+  if (st.envMode !== d.envMode) out.push({ none: '建物なし', residential: '住宅街', city: 'ビル街' }[st.envMode as string] ?? '');
+  if (st.lanesMode !== d.lanesMode) out.push(`片側${st.lanesMode}車線`);
+  if (st.music !== d.music) out.push(`音楽${lv[st.music]}`);
+  if (st.ac !== d.ac) out.push(`エアコン${lv[st.ac]}`);
+  if (st.surface !== d.surface) out.push({ rough: '粗い路面', wet: '濡れた路面', normal: '' }[st.surface]);
+  if (st.rain !== d.rain) out.push('雨');
+  if (st.intersections !== d.intersections) out.push(`交差点${st.intersections}`);
+  if (st.mixEmpty !== d.mixEmpty) out.push('毎回救急車');
+  return out.filter(Boolean);
 }
 
 function assumptionsBlock() {
