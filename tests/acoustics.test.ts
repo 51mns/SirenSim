@@ -2,11 +2,12 @@ import { radiationGain, diffractionLoss, computePath, segmentThroughRect, airAbs
 import { faddeeva, sphericalQ, delanyBazley, div, c as cplx, abs as cabs } from '../src/sim/ground';
 import { CAR_MODELS } from '../src/sim/assumptions';
 import { generateCourse, ambulancePose } from '../src/sim/course';
-import { DEFAULT_SETTINGS, normalizeSettings } from '../src/sim/types';
+import { DEFAULT_SETTINGS, ACOUSTIC_PRESETS, normalizeSettings } from '../src/sim/types';
 import { Run } from '../src/sim/run';
 import { DEFAULT_FRACTIONS, bandNoise, noiseLevels, totalNoise } from '../src/sim/noise';
 import { makeNoise, analyze, profileAt } from '../src/sim/spectra';
 
+import { toneProfile, synthesizeSiren, clipStats, matchedPreview } from '../src/sim/sirenTone';
 import { receivedTone, dopplerFrequency, estimateHearing, sustainedDetection } from '../src/sim/hearing';
 
 let failed = 0;
@@ -163,7 +164,7 @@ for (const c of CAR_MODELS) {
 }
 {
   const sedan = CAR_MODELS.find((c) => c.id === 'sedan')!;
-  const st = { ...DEFAULT_SETTINGS, window: 'closed' as const, music: 'off' as const, ac: 'off' as const, surface: 'normal' as const, rain: false };
+  const st = { ...DEFAULT_SETTINGS, ...ACOUSTIC_PRESETS.legacy, window: 'closed' as const, music: 'off' as const, ac: 'off' as const, surface: 'normal' as const, rain: false };
   for (const v of [40, 60]) {
     const t = totalNoise(noiseLevels(v, 0, sedan, st));
     ok(t >= 58 && t <= 68, `一般乗用車 ${v}km/h の車内騒音 ${t.toFixed(1)} dB(A)（58〜68）`);
@@ -229,5 +230,37 @@ function canRenderEnergy(p: ReturnType<typeof computePath>) {
   const r=new Run(c,st,DEFAULT_FRACTIONS);
   for(let i=0;i<60;i++)r.step(1/60,1);
   ok(ev.tStart>t0+.1,'unstarted encounter shifts after braking in comparison mode');
+}
+// 13. Audibility sensitivity: independent physical parameters and RMS-neutral timbre.
+{
+  const lst={x:0,y:22.3,hx:0,hy:-1}, ca={car,window:'closed' as const};
+  for(const level of [90,95,100,105,110]){
+    const p=computePath(src,lst,[],ca,level);
+    ok(Math.abs(p.inHigh-p20.inHigh-(level-90))<1e-7 && Math.abs(p.inLow-p20.inLow-(level-90))<1e-7,`source ${level} dB changes both received tones by exact offset`);
+    ok(Math.abs(openFieldLevel(src,{x:0,y:22.3},1.5,960,true,level)-level)<.05,`20m anchor ${level} dB`);
+  }
+  const less=computePath(src,lst,[],{...ca,insulationDb:-8},90);
+  ok(Math.abs(less.inHigh-p20.inHigh-8)<1e-7 && Math.abs(less.outHigh-p20.outHigh)<1e-7,'insulation affects cabin, not outdoor pressure');
+  ok(transmissionLoss(770,0,{...ca,insulationSlope:12})<transmissionLoss(770,0,{...ca,insulationSlope:0}),'frequency-dependent insulation slope');
+  const base={...DEFAULT_SETTINGS,...ACOUSTIC_PRESETS.legacy,music:'mid' as const,ac:'mid' as const,rain:true};
+  const n1=noiseLevels(40,0,car,base),n2=noiseLevels(40,0,car,{...base,drivingNoiseDb:-15});
+  ok(Math.abs(n2.road-n1.road+15)<1e-7 && Math.abs(n2.wind-n1.wind+15)<1e-7 && Math.abs(n2.engine-n1.engine+15)<1e-7,'driving-noise correction only changes driving sources');
+  ok(n2.music===n1.music && n2.ac===n1.ac && n2.rain===n1.rain && n2.motor===n1.motor,'independent noise and off sources preserved');
+  const old=computePath(src,lst,[],ca,90), modern=computePath(src,lst,[],ca,100);
+  const legacyNoise=noiseLevels(40,0,car,{...DEFAULT_SETTINGS,...ACOUSTIC_PRESETS.legacy});
+  const modernNoise=noiseLevels(40,0,car,DEFAULT_SETTINGS);
+  const ho=estimateHearing(old,.3,legacyNoise,DEFAULT_FRACTIONS,null,0,'classic');
+  const hm=estimateHearing(modern,.3,modernNoise,DEFAULT_FRACTIONS,null,0,'modulated');
+  ok(hm.snr-ho.snr>13&&hm.snr-ho.snr<16,`new default modeled SNR difference ${(hm.snr-ho.snr).toFixed(1)} dB`);
+  for(const s of ['classic','modulated'] as const){
+    const p=toneProfile(s),wave=synthesizeSiren(s,44100,5.2);
+    ok(Math.abs(clipStats(wave).rms-1)<.02,`normalized ${s} waveform RMS ${clipStats(wave).rms.toFixed(3)}`);
+    ok((s==='classic'?p.depth===0:p.depth>0&&p.tremoloHz===10&&p.harmonics[1]>0),'tone structure '+s);
+  }
+  const previews=matchedPreview([synthesizeSiren('classic',44100,2.6),synthesizeSiren('modulated',44100,2.6)]);
+  const a=clipStats(previews[0]),b=clipStats(previews[1]);
+  ok(Math.abs(a.rms-b.rms)<1e-6&&Math.max(a.peak,b.peak)<=10**(-12/20)+1e-6,'matched preview RMS and peak headroom');
+  const ns=normalizeSettings({sirenLevelDb:999,drivingNoiseDb:-999,insulationDb:Infinity,insulationSlope:-3,toneStyle:'invalid'});
+  ok(ns.sirenLevelDb===110&&ns.drivingNoiseDb===-20&&ns.insulationDb===0&&ns.insulationSlope===0&&ns.toneStyle==='modulated','new acoustic settings validated');
 }
 if (failed) { console.log(`${failed} failed`); process.exit(1); } else console.log('all passed');

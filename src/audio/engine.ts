@@ -1,6 +1,6 @@
 /**
  * Web Audio のグラフ。音圧 [dB] を受け取り、REF_DB を振幅1として出力する（相対レベルはすべて計算値どおり）。
- * サイレンは 960/770Hz の純音なので dB SPL ≒ dB(A)。車内騒音は dB(A) で与え、各音源の
+ * サイレンの基準は非加重RMS（倍音・振幅変調込みの近似）、車内騒音は dB(A) で与え、各騒音源の
  * 「A特性で聞いた RMS」を起動時に実測して、その値で割って再生音量を決める。
  * サイレン: 960Hz / 770Hz の発振器 → ピー・ポーの切り替え → 方向ごとの音圧 → 遅延（距離に応じて変わる＝ドップラー）
  *          → 倍音のローパス → 立体音響（HRTF）→ 出力
@@ -11,7 +11,8 @@ import { makeNoise, analyze, aWeightDb, type NoiseKind } from '../sim/spectra';
 import type { BandFractions, NoiseLevels } from '../sim/noise';
 import { DEFAULT_FRACTIONS } from '../sim/noise';
 import type { PathResult } from '../sim/acoustics';
-import type { Surface } from '../sim/types';
+import type { Surface, ToneStyle } from '../sim/types';
+import { toneProfile } from '../sim/sirenTone';
 import { Music } from './music';
 
 const REF_DB = 90; // この音圧を振幅1とする（あとで master で全体を持ち上げる）
@@ -31,6 +32,10 @@ export class AudioEngine {
   private echoSpH: GainNode; private echoSpL: GainNode; private echoDelay: DelayNode; private echoDelayL: DelayNode; private echoLp: BiquadFilterNode; private echoPanner: PannerNode;
   private echoLen = NaN;
   private oscH: OscillatorNode; private oscL: OscillatorNode;
+  private tremolo: OscillatorNode; private tremoloAmount: GainNode;
+  private modH: GainNode; private modL: GainNode;
+  private norm: GainNode; private normE: GainNode;
+  private toneStyle: ToneStyle | null = null;
   private gateScheduledUntil = 0; private gateHigh = true; private sirenOn = false;
   private noise: Partial<Record<NoiseKind, { src: AudioBufferSourceNode; gain: GainNode }>> = {};
   private engOsc: OscillatorNode; private engOsc2: OscillatorNode; private engGain: GainNode; private engLp: BiquadFilterNode;
@@ -73,33 +78,35 @@ export class AudioEngine {
     }
 
     // サイレン
-    const h = SIREN.harmonics.value;
-    // disableNormalization: 自動の正規化をしない（しないと振幅が波形ごとに変わり、dB とずれる）
-    const wave = ctx.createPeriodicWave(new Float32Array([0, ...h]), new Float32Array(h.length + 1), { disableNormalization: true });
-    const hNorm = Math.sqrt(h.reduce((s, x) => s + x * x, 0) / 2); // 波形全体の RMS
-    this.oscH = ctx.createOscillator(); this.oscH.frequency.value = SIREN.freqHigh.value; this.oscH.setPeriodicWave(wave);
-    this.oscL = ctx.createOscillator(); this.oscL.frequency.value = SIREN.freqLow.value; this.oscL.setPeriodicWave(wave);
+    // RMS-normalized carrier and amplitude modulation are shared by all propagation paths.
+    this.tremolo=ctx.createOscillator(); this.tremolo.type='sine'; this.tremolo.frequency.value=SIREN.tremoloHz.value;
+    this.tremoloAmount=ctx.createGain(); this.tremoloAmount.gain.value=0;
+    this.modH=ctx.createGain(); this.modL=ctx.createGain();
+    this.tremolo.connect(this.tremoloAmount); this.tremoloAmount.connect(this.modH.gain); this.tremoloAmount.connect(this.modL.gain);
+    this.oscH = ctx.createOscillator(); this.oscH.frequency.value = SIREN.freqHigh.value;
+    this.oscL = ctx.createOscillator(); this.oscL.frequency.value = SIREN.freqLow.value;
     this.sirenGateH = ctx.createGain(); this.sirenGateH.gain.value = 0;
     this.sirenGateL = ctx.createGain(); this.sirenGateL.gain.value = 0;
     this.sirenSpH = ctx.createGain(); this.sirenSpH.gain.value = 0;
     this.sirenSpL = ctx.createGain(); this.sirenSpL.gain.value = 0;
-    const norm = ctx.createGain(); norm.gain.value = 1 / hNorm; // 波形全体の RMS を 1 にする（計算した dB がそのままの大きさになる）
+    const norm = this.norm = ctx.createGain();
     this.delay = ctx.createDelay(5); this.delayL = ctx.createDelay(5);
     this.sirenLp = ctx.createBiquadFilter(); this.sirenLp.type = 'lowpass'; this.sirenLp.frequency.value = 4000;
     this.panner = new PannerNode(ctx, { panningModel: 'HRTF', distanceModel: 'linear', rolloffFactor: 0, refDistance: 1, maxDistance: 1e4 });
-    this.oscH.connect(this.sirenGateH).connect(this.delay).connect(this.sirenSpH).connect(norm);
-    this.oscL.connect(this.sirenGateL).connect(this.delayL).connect(this.sirenSpL).connect(norm);
+    this.oscH.connect(this.modH).connect(this.sirenGateH).connect(this.delay).connect(this.sirenSpH).connect(norm);
+    this.oscL.connect(this.modL).connect(this.sirenGateL).connect(this.delayL).connect(this.sirenSpL).connect(norm);
     norm.connect(this.sirenLp).connect(this.panner).connect(this.sirenBus);
     // 反射音のチェーン（同じ発振器・同じピーポーの切り替えを共有し、経路長と方向だけが違う）
     this.echoSpH = ctx.createGain(); this.echoSpH.gain.value = 0;
     this.echoSpL = ctx.createGain(); this.echoSpL.gain.value = 0;
-    const normE = ctx.createGain(); normE.gain.value = 1 / hNorm;
+    const normE = this.normE = ctx.createGain();
     this.echoDelay = ctx.createDelay(5); this.echoDelayL = ctx.createDelay(5);
     this.echoLp = ctx.createBiquadFilter(); this.echoLp.type = 'lowpass'; this.echoLp.frequency.value = 4000;
     this.echoPanner = new PannerNode(ctx, { panningModel: 'HRTF', distanceModel: 'linear', rolloffFactor: 0, refDistance: 1, maxDistance: 1e4 });
     this.sirenGateH.connect(this.echoDelay).connect(this.echoSpH).connect(normE);
     this.sirenGateL.connect(this.echoDelayL).connect(this.echoSpL).connect(normE);
     normE.connect(this.echoLp).connect(this.echoPanner).connect(this.sirenBus);
+    this.setToneStyle('modulated');
 
     // エンジン（点火周波数ののこぎり波＋半分の周波数）
     const eng = engineChain(ctx);
@@ -140,7 +147,7 @@ export class AudioEngine {
       if (k === 'ac') this.fractions.ac = nb.bandFractionDb;
       if (k === 'rain') this.fractions.rain = nb.bandFractionDb;
     }
-    this.oscH.start(); this.oscL.start(); this.engOsc.start(); this.engOsc2.start(); this.motOsc.start();
+    this.tremolo.start(); this.oscH.start(); this.oscL.start(); this.engOsc.start(); this.engOsc2.start(); this.motOsc.start();
     await this.calibrate();
     this.selectRoad(surface);
   }
@@ -251,6 +258,18 @@ export class AudioEngine {
 
   setMotorSpeed(vKmh: number) {
     setT(this.motOsc.frequency, 200 + vKmh * 30, this.ctx.currentTime, 0.1);
+  }
+
+  /** Call between runs / previews, while the gates are silent. */
+  setToneStyle(style: ToneStyle) {
+    if (this.toneStyle === style) return;
+    this.sirenStop(); this.toneStyle=style;
+    const p=toneProfile(style), t=this.ctx.currentTime;
+    const wave=this.ctx.createPeriodicWave(new Float32Array([0,...p.harmonics]),new Float32Array(p.harmonics.length+1),{disableNormalization:true});
+    this.oscH.setPeriodicWave(wave); this.oscL.setPeriodicWave(wave);
+    this.norm.gain.setValueAtTime(1/p.harmonicRms,t); this.normE.gain.setValueAtTime(1/p.harmonicRms,t);
+    this.modH.gain.setValueAtTime(1/p.modulationRms,t); this.modL.gain.setValueAtTime(1/p.modulationRms,t);
+    this.tremoloAmount.gain.setValueAtTime(p.depth/p.modulationRms,t);
   }
 
   /** サイレンの開始。ピー・ポーの切り替えを先まで予約していく */

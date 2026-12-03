@@ -31,7 +31,7 @@ h2 { font-size: 1rem; margin: 0 0 10px; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--grid); }
 .row:last-child { border-bottom: none; }
-.row label { flex: 0 0 auto; font-size: .92rem; }
+.row label { flex: 0 1 auto; min-width: 0; font-size: .92rem; }
 .row .ctl { display: flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 select, input[type=number] { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
 input[type=number] { width: 120px; }

@@ -2,6 +2,8 @@
 import { SIREN, SPEED_OF_SOUND } from './assumptions';
 import { dbSum, type PathResult } from './acoustics';
 import { bandNoise, type BandFractions, type NoiseLevels } from './noise';
+import { toneProfile } from './sirenTone';
+import type { ToneStyle } from './types';
 
 export function receivedTone(elapsed: number, length: number): 'high' | 'low' | null {
   const emissionTime = elapsed - length / SPEED_OF_SOUND;
@@ -15,7 +17,7 @@ export function dopplerFrequency(f: number, length: number, previousLength: numb
   return Math.abs(radial) <= 45 ? f * (1 - radial / SPEED_OF_SOUND) : f;
 }
 export function estimateHearing(path: PathResult, elapsed: number, n: NoiseLevels, fractions: BandFractions,
-    previous?: PathResult | null, dt = 0) {
+    previous?: PathResult | null, dt = 0, style: ToneStyle = 'classic') {
   let fh = dopplerFrequency(SIREN.freqHigh.value, path.pathLength, previous?.pathLength ?? NaN, dt);
   let fl = dopplerFrequency(SIREN.freqLow.value, path.pathLength, previous?.pathLength ?? NaN, dt);
   const mainTone = receivedTone(elapsed, path.pathLength);
@@ -28,8 +30,9 @@ export function estimateHearing(path: PathResult, elapsed: number, n: NoiseLevel
   }
   // Same two-path approximation as the renderer. The physical estimate is an energy
   // sum; actual coherent playback may differ and is recorded separately.
-  const high = dbSum(mainTone === 'high' ? path.renderMainInHigh : -Infinity, echoTone === 'high' ? echo!.inHigh : -Infinity);
-  const low = dbSum(mainTone === 'low' ? path.renderMainInLow : -Infinity, echoTone === 'low' ? echo!.inLow : -Infinity);
+  const bandOffset = toneProfile(style).fundamentalBandDb; // long-term fundamental/sideband energy; higher harmonics not used for detection
+  const high = dbSum(mainTone === 'high' ? path.renderMainInHigh : -Infinity, echoTone === 'high' ? echo!.inHigh : -Infinity) + bandOffset;
+  const low = dbSum(mainTone === 'low' ? path.renderMainInLow : -Infinity, echoTone === 'low' ? echo!.inLow : -Infinity) + bandOffset;
   const nh = bandNoise(n, fractions, fh), nl = bandNoise(n, fractions, fl);
   const hSnr = high - nh, lSnr = low - nl;
   const useHigh = hSnr >= lSnr;

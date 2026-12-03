@@ -65,6 +65,7 @@ export class Run {
   }
 
   get ownX() { return ownLaneX(); }
+  get carAcoustics() { return {car:this.car,window:this.st.window,insulationDb:this.st.insulationDb,insulationSlope:this.st.insulationSlope}; }
   get listener(): Pose { return { x: this.ownX + LISTENER.driverOffset.value, y: this.y, hx: 0, hy: 1 }; }
 
   /** 時刻 t で鳴っている救急車 */
@@ -128,9 +129,9 @@ export class Run {
       frequency: 960, siren: -Infinity, noise: bandNoise(n, this.fractions, 960), snr: -Infinity };
     const sirenElapsed = act ? this.t - act.inter.event!.tStart : 0;
     if (act) {
-      path = computePath(act.pose, this.listener, this.course.buildings, { car: this.car, window: this.st.window });
+      path = computePath(act.pose, this.listener, this.course.buildings, this.carAcoustics, this.st.sirenLevelDb);
       const prev = this.previousFrame?.ambIdx === act.idx ? this.previousFrame : null;
-      h = estimateHearing(path, sirenElapsed, n, this.fractions, prev?.path, prev ? this.t - prev.t : 0);
+      h = estimateHearing(path, sirenElapsed, n, this.fractions, prev?.path, prev ? this.t - prev.t : 0, this.st.toneStyle);
     }
     return {
       t: this.t, y: this.y, v: this.v, brake: this.brake, accel: this.accel,
