@@ -57,9 +57,12 @@ export class TopDownScene {
     };
     car(ownX, ownY, 0, 1, '#2f6fd6', false);
     if (amb) car(amb.x, amb.y, amb.hx, amb.hy, '#f7f7f7', true);
-    g.fillStyle = 'rgba(0,0,0,.5)'; g.fillRect(0, 0, W, 26);
-    g.fillStyle = '#fff'; g.font = '12px system-ui, sans-serif';
-    g.fillText('この端末では3D表示が使えないため、上から見た表示にしています（音の計算は同じです）', 80, 17);
+    const msg = 'この端末では3D表示が使えないため、上から見た表示にしています（音の計算は同じです）';
+    g.font = '12px system-ui, sans-serif';
+    const tw = g.measureText(msg).width;
+    const by = Math.max(40, H * 0.08);
+    g.fillStyle = 'rgba(0,0,0,.55)'; g.fillRect(W / 2 - tw / 2 - 10, by - 15, tw + 20, 22);
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.fillText(msg, W / 2, by); g.textAlign = 'left';
     return { mirror: null };
   }
   dispose() { /* 何もしない */ }
