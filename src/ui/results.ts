@@ -41,7 +41,7 @@ export function eventSummary(e: EventResult): { label: string; value: string; to
 
 /** 聞こえにくかった理由を、数値から短く説明する */
 export function explain(log: RunLog, e: EventResult): string {
-  const win = log.frames.filter((f) => f.t >= e.tStart && f.t <= e.tCenter && f.path);
+  const win = log.frames.filter((f) => f.ambIdx === e.index && f.path && Number.isFinite(f.siren) && (!e.passOccurred || f.t <= e.tCenter));
   if (win.length === 0) return '';
   const ref = e.tBrake ?? e.tDetect ?? e.tCenter;
   const before = win.filter((f) => f.t <= ref);
@@ -67,9 +67,10 @@ export function drawGraph(cv: HTMLCanvasElement, log: RunLog, e: EventResult, co
   cv.width = W * dpr; cv.height = H * dpr;
   const g = cv.getContext('2d')!; g.scale(dpr, dpr);
   const pad = { l: 42, r: 10, t: 14, b: 40 };
-  const t0 = e.tStart, t1 = Math.min(e.tCenter + 4, log.frames[log.frames.length - 1].t);
+  const t0 = e.tStart, t1 = Math.min(e.tEnd, log.frames[log.frames.length - 1].t);
   const frames = log.frames.filter((f) => f.t >= t0 && f.t <= t1);
-  const lo = 20, hi = 80;
+  const values = [...frames, ...(compare?.frames.filter(f=>f.t>=t0&&f.t<=t1) ?? [])].flatMap(f=>[f.siren,f.noiseBand,f.noiseBand+HEARING.detectSnr.value]).filter(Number.isFinite);
+  const lo = Math.min(20, Math.floor(Math.min(...values,20)/10)*10), hi = Math.max(80,Math.ceil(Math.max(...values,80)/10)*10);
   const X = (t: number) => pad.l + ((t - t0) / (t1 - t0)) * (W - pad.l - pad.r);
   const Y = (db: number) => pad.t + (1 - (Math.max(lo, Math.min(hi, db)) - lo) / (hi - lo)) * (H - pad.t - pad.b - 18);
   const txt = css('--text'), muted = css('--muted'), grid = css('--grid');

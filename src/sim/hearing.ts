@@ -16,11 +16,16 @@ export function dopplerFrequency(f: number, length: number, previousLength: numb
 }
 export function estimateHearing(path: PathResult, elapsed: number, n: NoiseLevels, fractions: BandFractions,
     previous?: PathResult | null, dt = 0) {
-  const fh = dopplerFrequency(SIREN.freqHigh.value, path.pathLength, previous?.pathLength ?? NaN, dt);
-  const fl = dopplerFrequency(SIREN.freqLow.value, path.pathLength, previous?.pathLength ?? NaN, dt);
+  let fh = dopplerFrequency(SIREN.freqHigh.value, path.pathLength, previous?.pathLength ?? NaN, dt);
+  let fl = dopplerFrequency(SIREN.freqLow.value, path.pathLength, previous?.pathLength ?? NaN, dt);
   const mainTone = receivedTone(elapsed, path.pathLength);
   const echo = path.reflections[0];
   const echoTone = echo ? receivedTone(elapsed, echo.pathLength) : null;
+  const prevEcho = previous?.reflections[0];
+  if (echo && prevEcho && Math.hypot(echo.point.x-prevEcho.point.x,echo.point.y-prevEcho.point.y) < 2) {
+    if (echoTone === 'high' && (mainTone !== 'high' || echo.inHigh > path.renderMainInHigh)) fh = dopplerFrequency(SIREN.freqHigh.value,echo.pathLength,prevEcho.pathLength,dt);
+    if (echoTone === 'low' && (mainTone !== 'low' || echo.inLow > path.renderMainInLow)) fl = dopplerFrequency(SIREN.freqLow.value,echo.pathLength,prevEcho.pathLength,dt);
+  }
   // Same two-path approximation as the renderer. The physical estimate is an energy
   // sum; actual coherent playback may differ and is recorded separately.
   const high = dbSum(mainTone === 'high' ? path.renderMainInHigh : -Infinity, echoTone === 'high' ? echo!.inHigh : -Infinity);

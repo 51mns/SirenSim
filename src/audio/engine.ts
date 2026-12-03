@@ -206,15 +206,20 @@ export class AudioEngine {
 
   /** Digital RMS at the output of the spatial renderer, before master gain/compression.
    * These are dBFS-like relative levels, NOT calibrated ear SPL. */
-  measurePlayback() {
+  measurePlayback(frequency: number) {
     const levels: Record<string, number> = {};
     for (const m of this.monitors) {
       m.node.getFloatTimeDomainData(m.buffer);
-      let power = 0;
-      for (const v of m.buffer) power += v*v;
-      levels[m.name] = 10*Math.log10(Math.max(1e-30, power/m.buffer.length));
+      const measured = analyze(m.buffer, this.ctx.sampleRate, 0, [frequency,770,960]);
+      levels[m.name + 'RmsDbfs'] = measured.rmsDb;
+      levels[m.name + 'ADbfs'] = measured.rmsDb + measured.aRelDb;
+      for (const [i, label] of ['EffectiveBand','770Band','960Band'].entries()) {
+        levels[m.name + label + 'Dbfs'] = measured.rmsDb + measured.aRelDb + measured.bands[i];
+      }
     }
-    return { audioTime: this.ctx.currentTime, sampleRate: this.ctx.sampleRate, limiterReduction: this.limiterReduction, ...levels };
+    return { audioTime: this.ctx.currentTime, sampleRate: this.ctx.sampleRate, windowSeconds:2048/this.ctx.sampleRate, frequency, limiterReduction: this.limiterReduction, ...levels,
+      leftBandSnr:levels.sirenLeftEffectiveBandDbfs-levels.noiseLeftEffectiveBandDbfs,
+      rightBandSnr:levels.sirenRightEffectiveBandDbfs-levels.noiseRightEffectiveBandDbfs };
   }
 
   setVolumeDb(db: number) {

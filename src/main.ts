@@ -139,7 +139,7 @@ function showSettings() {
   c2.append(row('車線', select([['mixed', '走行中に変化'], [1, '片側1車線'], [2, '片側2車線']] as [Settings['lanesMode'], string][],
     () => settings.lanesMode, (v) => (settings.lanesMode = v))));
   c2.append(row('交差点の数', seg([[5, '5'], [8, '8'], [12, '12']], () => settings.intersections, (v) => (settings.intersections = v))));
-  c2.append(row('救急車が来ない交差点も混ぜる', seg([[true, 'はい'], [false, 'いいえ']], () => settings.mixEmpty, (v) => (settings.mixEmpty = v))));
+  c2.append(row('救急車が来ない交差点も混ぜる', seg([[true, 'はい'], [false, '時間が重ならない範囲で毎回']], () => settings.mixEmpty, (v) => (settings.mixEmpty = v))));
   c2.append(row('遭遇タイミング', seg([[false, '固定（通常）'], [true, '位置に追従（比較用）']], () => settings.alignEvents, (v) => (settings.alignEvents = v))));
 
   const c3 = el('div', { class: 'card' }); c3.append(el('h2', {}, '音量と再現'));
@@ -155,7 +155,7 @@ function showSettings() {
   dice.onclick = () => { settings.seed = randomSeed(); seedIn.value = String(settings.seed); saveSettings(); };
   const sw = el('span', { class: 'ctl' }); sw.append(seedIn, dice);
   c3.append(row('道の番号（シード）', sw));
-  c3.append(el('p', { class: 'note' }, '同じ番号なら同じ道・同じタイミングで救急車が来ます。音量テストで、車内の音が普段の運転と同じくらいに聞こえるよう合わせると比較しやすくなります。'));
+  c3.append(el('p', { class: 'note' }, '同じ設定と番号なら同じ道になります。固定モードでは救急車の時刻も同じです。音量テストで、車内の音が普段の運転と同じくらいに聞こえるよう合わせると比較しやすくなります。'));
   const copy = el('button', { class: 'btn small', type: 'button' }, '設定をURLでコピー');
   copy.onclick = async () => { try { await navigator.clipboard.writeText(settingsUrl()); toast('この設定のURLをコピーしました'); } catch { prompt('URL', settingsUrl()); } };
   c3.append(row('', copy));
@@ -330,7 +330,7 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
       fr = run.step(step, brakeIn); accumulator -= step;
     }
     if (run.t - lastMeasurement >= 0.2) {
-      audioDiagnostics.push({ t:run.t, modeledSiren:fr.siren, modeledNoise:fr.noiseTotal, modeledSnr:fr.snr, ...eng.measurePlayback() }); lastMeasurement = run.t;
+      audioDiagnostics.push({ t:run.t, modeledSiren:fr.siren, modeledNoise:fr.noiseTotal, modeledSnr:fr.snr, ...eng.measurePlayback(fr.frequency) }); lastMeasurement = run.t;
     }
     // 音
     const n = run.noise();
@@ -351,8 +351,8 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
     if (run.finished) {
       const log = run.log();
       log.audioDiagnostics = audioDiagnostics;
-      log.metadata = { modelVersion:'acoustic-validity-v2', buildSha:(import.meta as ImportMeta & {env?:Record<string,string>}).env?.VITE_BUILD_SHA ?? 'unknown', sampleRate:eng.ctx.sampleRate, volumeDb, timingGaps, fixedStepSeconds:step, calibration:eng.calibration,
-        assumptions:{siren:A.SIREN,ground:A.GROUND,facade:A.FACADE,diffraction:A.DIFFRACTION,listener:A.LISTENER,window:A.WINDOW,cars:A.CAR_MODELS,noise:A.NOISE,hearing:A.HEARING,driving:A.DRIVING,ambulance:A.AMBULANCE}, course, bandFractions:eng.fractions, audioLevelUnits:'relative digital RMS before master (not physical SPL)' };
+      log.metadata = structuredClone({ modelVersion:'acoustic-validity-v2', buildSha:(import.meta as ImportMeta & {env?:Record<string,string>}).env?.VITE_BUILD_SHA ?? 'unknown', sampleRate:eng.ctx.sampleRate, volumeDb, timingGaps, fixedStepSeconds:step, calibration:eng.calibration,
+        assumptions:{siren:A.SIREN,ground:A.GROUND,facade:A.FACADE,diffraction:A.DIFFRACTION,listener:A.LISTENER,window:A.WINDOW,cars:A.CAR_MODELS,noise:A.NOISE,hearing:A.HEARING,driving:A.DRIVING,ambulance:A.AMBULANCE}, course:{...course,intersections:course.intersections.map(i=>({...i,event:i.event?{...i.event,table:{...i.event.table,s:Array.from(i.event.table.s)}}:null}))}, bandFractions:run.fractions, audioLevelUnits:'relative digital RMS before master (not physical SPL)' });
       cleanup();
       if (replayOf) { compareLog = log; showResults(lastLog!, course, compareLog); }
       else { lastLog = log; lastCourse = course; compareLog = null; showResults(log, course, null); }
@@ -375,7 +375,7 @@ function showResults(log: RunLog, course: Course, compare: RunLog | null) {
     + `・道の番号 ${st.seed}。救急車が来たのは ${log.events.length} か所、救急車が鳴っていないときのブレーキは ${log.falseBrakes} 回でした（理由は判定していません）。`));
   if (compare) {
     const cs = compare.settings; const cc = A.CAR_MODELS.find((c) => c.id === cs.carId)!;
-    page.append(el('p', { class: 'note' }, `点線は同じ走行を「${cc.label}・窓${{ closed: '全閉', half: '半開', open: '全開' }[cs.window]}・音楽${{ off: 'OFF', low: '小', mid: '中', high: '大' }[cs.music]}・エアコン${{ off: 'OFF', low: '弱', mid: '中', high: '強' }[cs.ac]}」で聞いたときのサイレンです。`));
+    page.append(el('p', { class: 'note' }, `色付きの点線は同じ走行を「${cc.label}・窓${{ closed: '全閉', half: '半開', open: '全開' }[cs.window]}・音楽${{ off: 'OFF', low: '小', mid: '中', high: '大' }[cs.music]}・エアコン${{ off: 'OFF', low: '弱', mid: '中', high: '強' }[cs.ac]}」で聞いたときのサイレンと検知目安です。`));
   }
   if (log.events.length === 0) page.append(el('p', {}, '途中で中止したため、救急車の記録がありません。'));
 
@@ -402,7 +402,7 @@ function showResults(log: RunLog, course: Course, compare: RunLog | null) {
     range.value = String(e.tBrake ?? e.tDetect ?? e.tCenter);
     scrub.append(play, range); left.append(scrub);
     right.append(el('h2', {}, '耳元の音の大きさ'), graph,
-      el('div', { class: 'legend' }, `<span><i style="background:var(--siren)"></i>サイレン（車内・耳元）</span><span><i style="background:var(--muted)"></i>同じ周波数帯の車内騒音</span><span>点線(灰): 聞こえ始めの目安</span>${compare ? '<span><i style="background:var(--accent2)"></i>別条件のサイレン</span>' : ''}`));
+      el('div', { class: 'legend' }, `<span><i style="background:var(--siren)"></i>サイレン（車内・耳元）</span><span><i style="background:var(--muted)"></i>同じ周波数帯の車内騒音</span><span>点線(灰): 聞こえ始めの目安</span>${compare ? '<span><i style="background:var(--accent2)"></i>別条件のサイレンと検知目安</span>' : ''}`));
     charts.append(left, right); card.append(charts); body.append(card);
     const redraw = () => drawMap(map, course, log, e, Number(range.value));
     range.oninput = redraw;
@@ -445,6 +445,8 @@ function showResults(log: RunLog, course: Course, compare: RunLog | null) {
   json.onclick = () => download(`sirensim-${st.seed}.json`, JSON.stringify({ ...log, compare:compare ?? undefined }, null, 2), 'application/json');
   act.append(again, listen, newRoad, back, csv, json);
   page.append(act);
+  if (log.audioDiagnostics?.length) page.append(el('p', {class:'note'}, `再生信号の左右別・帯域別測定 ${log.audioDiagnostics.length} 件をJSONに保存できます（デジタル相対値、耳元の実測ではありません）。`));
+  if ((log.metadata?.timingGaps as unknown[] | undefined)?.length) page.append(el('p',{class:'note'},'走行中に中断があったため、反応時間の厳密な比較からは除外してください。'));
   page.append(el('p', { class: 'note' },
     '「検知候補（推定）」は、実際に到達すると推定した音の帯域で仮の閾値を0.2秒継続した時刻です。人間の認識や実際の耳元音圧を保証しません。'
     + 'ブレーキ操作の時刻もサイレンを認識した時刻と一致するとは限らず、救急車の進路によって必要な対応は変わるため、停止位置だけで安全かどうかは判断できません。'));

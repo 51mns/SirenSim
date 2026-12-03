@@ -16,14 +16,14 @@ export interface Frame {
   sirenHigh: number; sirenLow: number; noiseHigh: number; noiseLow: number;
   frequency: number; snr: number; sirenElapsed: number;
   noiseBand: number;              // 臨界帯域の騒音 [dB SPL]
-  noiseTotal: number;             // 全体の車内騒音 [dB SPL]
+  noiseTotal: number;             // 全体の車内騒音 [dB(A)]
 }
 
 export interface EventResult {
   index: number;                  // 交差点番号
   dir: Direction;
   tStart: number; tCenter: number; tEnd: number;
-  tDetect: number | null;         // 物理的に聞こえ始めた推定時刻
+  tDetect: number | null;         // 仮の検知条件が継続した推定時刻
   tClear: number | null;
   tBrake: number | null;          // 最初にブレーキを踏んだ時刻
   distAtBrake: number | null;     // その時の救急車との距離
@@ -58,6 +58,8 @@ export class Run {
 
   constructor(public course: Course, public st: Settings, public fractions: BandFractions,
               private replay: RunLog | null = null) {
+    this.st = { ...st };
+    this.fractions = structuredClone(fractions);
     this.v = st.ownSpeedKmh / 3.6;
     this.car = CAR_MODELS.find((c) => c.id === st.carId) ?? CAR_MODELS[1];
   }
@@ -91,7 +93,8 @@ export class Run {
       const v0 = this.v;
       this.v = Math.max(0, this.v + a * dt);
       this.accel = dt > 0 ? (this.v - v0) / dt : 0;
-      this.y += ((v0 + this.v) / 2) * dt;
+      const motionTime = a < 0 && v0 + a * dt < 0 ? v0 / -a : dt;
+      this.y += ((v0 + this.v) / 2) * motionTime;
       this.t += dt;
       if (this.st.alignEvents) {
         // Freeze any event that has started. Only future events follow accumulated driving delay.
@@ -152,7 +155,7 @@ export class Run {
   }
 
   log(): RunLog {
-    return { settings: this.st, frames: this.frames, events: evaluate(this), falseBrakes: this.falseBrakes, finished: this.finished };
+    return { settings: { ...this.st }, frames: this.frames, events: evaluate(this), falseBrakes: this.falseBrakes, finished: this.finished };
   }
 }
 

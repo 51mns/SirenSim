@@ -1,5 +1,5 @@
 /** 車内騒音のレベル計算（純粋関数） */
-import { NOISE, WINDOW, type CarModel } from './assumptions';
+import { HEARING, NOISE, WINDOW, type CarModel } from './assumptions';
 import type { Settings } from './types';
 import { dbSum } from './acoustics';
 import { aWeightDb, auditoryPower, profileAt } from './spectra';
@@ -55,15 +55,15 @@ export function noiseLevels(vKmh: number, accel: number, car: CarModel, st: Sett
     engineFrequency: rpm / 60 * car.cylinders / 2, motorFrequency: 200 + v * 30 };
 }
 
-/** 全体の車内騒音 [dB SPL] */
+/** 全体の車内騒音 [dB(A)] */
 export function totalNoise(n: NoiseLevels) {
   return dbSum(n.road, n.wind, n.engine, n.motor, n.ac, n.music, n.rain);
 }
 
-/** サイレン周波数付近の臨界帯域に入る騒音レベル [dB SPL]（マスキングの目安） */
+/** サイレン周波数付近の実効騒音レベル [dB SPL]（静かな場合は仮の聴覚床を使用） */
 export function bandNoise(n: NoiseLevels, fr: BandFractions, center = 865) {
   const sources: NoiseSource[] = ['road', 'wind', 'engine', 'motor', 'ac', 'music', 'rain'];
-  return dbSum(...sources.map(k => {
+  return Math.max(HEARING.quietBandFloor.value, dbSum(...sources.map(k => {
     if (n[k] <= -150) return -Infinity;
     let frac = fr.profiles?.[k] ? profileAt(fr.profiles[k]!, center) : fr[k];
     if (k === 'motor') {
@@ -78,5 +78,5 @@ export function bandNoise(n: NoiseLevels, fr: BandFractions, center = 865) {
       }
     }
     return n[k] + frac;
-  }));
+  })));
 }
