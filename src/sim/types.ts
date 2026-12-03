@@ -34,7 +34,7 @@ export const DEFAULT_SETTINGS: Settings = {
   rain: false,
   music: 'off',
   ac: 'off',
-  intersections: 5,
+  intersections: 8,
   mixEmpty: true,
 };
 

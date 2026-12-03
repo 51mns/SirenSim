@@ -36,7 +36,7 @@ ok(Math.abs(diffractionLoss(-1e-4) - diffractionLoss(1e-4)) < 0.1, `N=0 付近�
 ok(diffractionLoss(-0.25) === 0 && diffractionLoss(1) > 12 && diffractionLoss(1) < 15, `N=1 で約13dB (${diffractionLoss(1).toFixed(1)})`);
 
 // 4. 建物の陰に入ると減衰し、角の付近で連続的に変わる
-const bld = [{ x0: 5, x1: 25, y0: 5, y1: 25, h: 30 }];
+const bld = [{ x0: 5, x1: 25, y0: 5, y1: 25, h: 30, roof: 0, kind: 'office' as const, ridge: 'x' as const }];
 ok(segmentThroughRect({ x: 0, y: 0 }, { x: 30, y: 30 }, bld[0]) > 0, '対角線は建物を通る');
 let prev: number | null = null, maxJump = 0;
 for (let x = -10; x <= 60; x += 0.25) {
@@ -56,8 +56,36 @@ ok(open.inHigh - closed.inHigh > 12, `窓全開で車内のサイレンが ${(op
 
 // 6. コースは同じシードで同じになる
 const c1 = generateCourse(DEFAULT_SETTINGS), c2 = generateCourse(DEFAULT_SETTINGS);
-ok(JSON.stringify(c1.buildings) === JSON.stringify(c2.buildings) && c1.intersections.length === 5, '同じシードで同じコース');
+ok(JSON.stringify(c1.buildings) === JSON.stringify(c2.buildings) && c1.intersections.length === DEFAULT_SETTINGS.intersections, '同じシードで同じコース');
 ok(c1.intersections.some((i) => i.event), `救急車イベントあり (${c1.intersections.filter((i) => i.event).map((i) => i.event!.dir).join(', ')})`);
+
+// 6b. 交差点の間隔・交差道路の車線数・救急車の方向・建物の寸法
+{
+  const gaps: number[] = []; const lanes = new Set<number>(); const dirCount: Record<string, number> = {};
+  let maxSameInCourse = 0, overlap = 0, badHouse = 0, badOffice = 0, nb = 0;
+  for (let sd = 1; sd <= 200; sd++) {
+    const c = generateCourse({ ...DEFAULT_SETTINGS, seed: sd });
+    for (let k = 1; k < c.intersections.length; k++) gaps.push(c.intersections[k].y - c.intersections[k - 1].y);
+    c.intersections.forEach((i) => lanes.add(i.lanes));
+    const seen: Record<string, number> = {};
+    for (const i of c.intersections) if (i.event) { dirCount[i.event.dir] = (dirCount[i.event.dir] ?? 0) + 1; seen[i.event.dir] = (seen[i.event.dir] ?? 0) + 1; }
+    const evs = Object.values(seen).reduce((a, b) => a + b, 0);
+    if (evs <= 4) maxSameInCourse = Math.max(maxSameInCourse, ...Object.values(seen));
+    const bs = c.buildings; nb += bs.length;
+    for (let a = 0; a < bs.length; a++) {
+      const b = bs[a];
+      if (b.kind === 'house' && (b.h + b.roof < 7 || b.h + b.roof > 9.1)) badHouse++;
+      if (b.kind === 'office' && (b.h < 10 || b.h > 41)) badOffice++;
+      for (let k = a + 1; k < bs.length; k++) { const o = bs[k]; if (o.x0 < b.x1 - 0.01 && o.x1 > b.x0 + 0.01 && o.y0 < b.y1 - 0.01 && o.y1 > b.y0 + 0.01) overlap++; }
+    }
+  }
+  ok(Math.min(...gaps) >= 100 && Math.max(...gaps) <= 200, `交差点の間隔 ${Math.min(...gaps).toFixed(0)}〜${Math.max(...gaps).toFixed(0)} m`);
+  ok(lanes.has(1) && lanes.has(2), '交差道路も片側1車線と2車線がある');
+  const v = Object.values(dirCount); const tot = v.reduce((a, b) => a + b, 0);
+  ok(v.length === 4 && Math.max(...v) / tot < 0.3 && Math.min(...v) / tot > 0.2, `救急車の方向の割合 ${JSON.stringify(dirCount)}`);
+  ok(maxSameInCourse <= 1, '1コースで4回までは同じ方向が重ならない');
+  ok(overlap === 0 && badHouse === 0 && badOffice === 0, `建物 ${nb} 棟: 重なり ${overlap}、住宅の高さ外れ ${badHouse}、ビルの高さ外れ ${badOffice}`);
+}
 
 // 7. ブレーキを踏まずに最後まで走れる
 const run = new Run(c1, DEFAULT_SETTINGS, DEFAULT_FRACTIONS);

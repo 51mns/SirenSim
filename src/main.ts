@@ -46,6 +46,7 @@ function loadSettings(): Settings {
     const d = DEFAULT_SETTINGS[k];
     (st as unknown as Record<string, unknown>)[k] = typeof d === 'number' ? Number(v) : typeof d === 'boolean' ? v === '1' : (/^\d+$/.test(v) ? Number(v) : v);
   }
+  if (![5, 8, 12].includes(st.intersections)) st.intersections = DEFAULT_SETTINGS.intersections;
   return st;
 }
 function saveSettings() { localStorage.setItem('sirensim.settings', JSON.stringify(settings)); }
@@ -98,31 +99,41 @@ function row(label: string, ctl: HTMLElement) {
 function showSettings() {
   stopLoop();
   app.innerHTML = '';
-  const page = el('div', { class: 'page' });
+  const page = el('div', { class: 'page start' });
   page.append(el('h1', {}, '救急車サイレン聴取シミュレーター'));
   page.append(el('p', { class: 'lead' },
-    '自車は設定した速度でまっすぐ走ります。救急車のサイレンに気づいたら、右のスライダーを下に引いてブレーキをかけてください。'
-    + '道路の車線数や建物は走りながら変わります。<b>ヘッドホンかイヤホンを使ってください。</b>'));
+    'まっすぐ走る車の中で、救急車のサイレンに気づいたら右のスライダーを下に引いてブレーキ。<b>ヘッドホンかイヤホンで聴いてください。</b>'));
 
+  // 最初に選ぶのは車種と窓だけ
+  const main = el('div', { class: 'card quick' });
+  main.append(row('車種', select(A.CAR_MODELS.map((c) => [c.id, c.label] as [string, string]), () => settings.carId, (v) => (settings.carId = v))));
+  main.append(row('運転席の窓', seg([['closed', '全閉'], ['half', '半開'], ['open', '全開']], () => settings.window, (v) => (settings.window = v))));
+  page.append(main);
+
+  const go = el('button', { class: 'btn primary big', type: 'button' }, '走行開始');
+  go.onclick = () => { startDrive(null).catch(showError); };
+  page.append(go);
+
+  // それ以外は詳細設定にまとめる（閉じた状態）
+  const more = el('details', { class: 'more' });
+  more.append(el('summary', {}, '詳細設定'));
   const g = el('div', { class: 'grid' });
-  const c1 = el('div', { class: 'card' }); c1.append(el('h2', {}, '走行条件（最初に決める）'));
-  c1.append(row('車種', select(A.CAR_MODELS.map((c) => [c.id, c.label] as [string, string]), () => settings.carId, (v) => (settings.carId = v))));
+  const c1 = el('div', { class: 'card' }); c1.append(el('h2', {}, '車内'));
   c1.append(row('自車速度', slider(20, 60, 5, () => settings.ownSpeedKmh, (v) => (settings.ownSpeedKmh = v), 'km/h')));
-  c1.append(row('救急車速度', slider(20, 80, 5, () => settings.ambulanceSpeedKmh, (v) => (settings.ambulanceSpeedKmh = v), 'km/h')));
-  c1.append(row('運転席の窓', seg([['closed', '全閉'], ['half', '半開'], ['open', '全開']], () => settings.window, (v) => (settings.window = v))));
   c1.append(row('音楽', seg([['off', 'OFF'], ['low', '小'], ['mid', '中'], ['high', '大']], () => settings.music, (v) => (settings.music = v))));
   c1.append(row('エアコン', seg([['off', 'OFF'], ['low', '弱'], ['mid', '中'], ['high', '強']], () => settings.ac, (v) => (settings.ac = v))));
+  c1.append(row('路面', seg([['normal', '一般'], ['rough', '粗い'], ['wet', '濡れ']], () => settings.surface, (v) => (settings.surface = v))));
+  c1.append(row('天候', seg([[false, '晴れ'], [true, '雨']], () => settings.rain, (v) => (settings.rain = v))));
 
   const c2 = el('div', { class: 'card' }); c2.append(el('h2', {}, '道路と救急車'));
-  c2.append(row('救急車の接近方向', select([['random', 'ランダム'], ['oncoming', '対向車線'], ['right', '右方向'], ['left', '左方向'], ['behind', '後方']],
+  c2.append(row('救急車速度', slider(20, 80, 5, () => settings.ambulanceSpeedKmh, (v) => (settings.ambulanceSpeedKmh = v), 'km/h')));
+  c2.append(row('救急車の接近方向', select([['random', 'ランダム（4方向を均等に）'], ['oncoming', '対向車線'], ['right', '右方向'], ['left', '左方向'], ['behind', '後方']],
     () => settings.direction, (v) => (settings.direction = v))));
   c2.append(row('周辺環境', select([['mixed', '走行中に変化'], ['none', '建物なし'], ['residential', '住宅街'], ['city', 'ビル街']],
     () => settings.envMode, (v) => (settings.envMode = v))));
   c2.append(row('車線', select([['mixed', '走行中に変化'], [1, '片側1車線'], [2, '片側2車線']] as [Settings['lanesMode'], string][],
     () => settings.lanesMode, (v) => (settings.lanesMode = v))));
-  c2.append(row('路面', seg([['normal', '一般'], ['rough', '粗い'], ['wet', '濡れ']], () => settings.surface, (v) => (settings.surface = v))));
-  c2.append(row('天候', seg([[false, '晴れ'], [true, '雨']], () => settings.rain, (v) => (settings.rain = v))));
-  c2.append(row('交差点の数', seg([[3, '3'], [5, '5'], [8, '8']], () => settings.intersections, (v) => (settings.intersections = v))));
+  c2.append(row('交差点の数', seg([[5, '5'], [8, '8'], [12, '12']], () => settings.intersections, (v) => (settings.intersections = v))));
   c2.append(row('救急車が来ない交差点も混ぜる', seg([[true, 'はい'], [false, 'いいえ']], () => settings.mixEmpty, (v) => (settings.mixEmpty = v))));
 
   const c3 = el('div', { class: 'card' }); c3.append(el('h2', {}, '音量と再現'));
@@ -138,18 +149,17 @@ function showSettings() {
   const sw = el('span', { class: 'ctl' }); sw.append(seedIn, dice);
   c3.append(row('道の番号（シード）', sw));
   c3.append(el('p', { class: 'note' }, '同じ番号なら同じ道・同じタイミングで救急車が来ます。音量テストで、車内の音が普段の運転と同じくらいに聞こえるよう合わせると比較しやすくなります。'));
+  const copy = el('button', { class: 'btn small', type: 'button' }, '設定をURLでコピー');
+  copy.onclick = async () => { try { await navigator.clipboard.writeText(settingsUrl()); toast('この設定のURLをコピーしました'); } catch { prompt('URL', settingsUrl()); } };
+  c3.append(row('', copy));
+  const reset = el('button', { class: 'btn small', type: 'button' }, '詳細設定を元に戻す');
+  reset.onclick = () => { settings = { ...DEFAULT_SETTINGS, seed: settings.seed, carId: settings.carId, window: settings.window }; saveSettings(); showSettings(); };
+  c3.append(row('', reset));
 
   g.append(c1, c2, c3);
-  page.append(g);
-
-  const act = el('div', { class: 'actions' });
-  const go = el('button', { class: 'btn primary', type: 'button' }, '走行開始');
-  go.onclick = () => { startDrive(null).catch(showError); };
-  const copy = el('button', { class: 'btn', type: 'button' }, '設定をコピー');
-  copy.onclick = async () => { try { await navigator.clipboard.writeText(settingsUrl()); toast('この設定のURLをコピーしました'); } catch { prompt('URL', settingsUrl()); } };
-  act.append(go, copy);
-  page.append(act);
-  page.append(assumptionsBlock());
+  more.append(g);
+  more.append(assumptionsBlock());
+  page.append(more);
   page.append(el('p', { class: 'note' },
     'サイレン音はプログラムで合成しています（ピー 960Hz／ポー 770Hz）。物理モデルの多くは仮定値で、実測データで置き換えられるようにしています。'
     + ' <a href="https://github.com/51mns/SirenSim">ソースコード（GitHub）</a>'));

@@ -37,6 +37,15 @@ export class TopDownScene {
       const hw = roadHalfWidth(c, it.y);
       const [sx0, sy] = P(-hw, it.y - it.halfWidth - 3); const [sx1] = P(0, 0);
       g.fillStyle = '#f2f2f2'; g.fillRect(sx0, sy - 0.45 * s, sx1 - sx0, 0.45 * s);
+      // 交差道路の区画線（片側2車線なら車線境界も）
+      g.strokeStyle = '#f2f2f2'; g.lineWidth = Math.max(1, 0.15 * s);
+      const lines: [number, boolean][] = it.lanes === 2 ? [[0, false], [3.25, true], [-3.25, true]] : [[0, true]];
+      for (const [dy, dash] of lines) for (const sg of [-1, 1]) {
+        g.setLineDash(dash ? [5 * s, 5 * s] : []);
+        const [ax, ay] = P(sg * (hw + 1), it.y + dy); const [bx] = P(sg * 1000, 0);
+        g.beginPath(); g.moveTo(ax, ay); g.lineTo(bx, ay); g.stroke();
+      }
+      g.setLineDash([]);
     }
     // 中央線
     g.strokeStyle = '#f2f2f2'; g.lineWidth = Math.max(1, 0.15 * s); g.setLineDash([5 * s, 5 * s]);
@@ -45,7 +54,7 @@ export class TopDownScene {
     for (const b of c.buildings) {
       if (b.y1 < yA || b.y0 > yB) continue;
       const [x0, y0] = P(b.x0, b.y1); const [x1, y1] = P(b.x1, b.y0);
-      g.fillStyle = b.h > 12 ? '#8e98a3' : '#d9c7a8'; g.fillRect(x0, y0, x1 - x0, y1 - y0);
+      g.fillStyle = b.kind === 'office' ? '#8e98a3' : '#d9c7a8'; g.fillRect(x0, y0, x1 - x0, y1 - y0);
       g.strokeStyle = 'rgba(0,0,0,.3)'; g.strokeRect(x0, y0, x1 - x0, y1 - y0);
     }
     const car = (x: number, y: number, hx: number, hy: number, color: string, light: boolean) => {

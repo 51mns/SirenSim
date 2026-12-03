@@ -1,5 +1,6 @@
 /** 運転席視点の3D表示（three.js）。2Dの (x, y) を three の (x, 高さ, -y) に対応させる。 */
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { roadHalfWidth, segmentAt, type Course } from '../sim/course';
 import { DRIVING, LISTENER } from '../sim/assumptions';
 import type { Pose } from '../sim/acoustics';
@@ -19,7 +20,7 @@ export class DriveScene {
     this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
     this.renderer.autoClear = false;
     this.scene.background = new THREE.Color(0xbfd6ea);
-    this.scene.fog = new THREE.Fog(0xbfd6ea, 120, 520);
+    this.scene.fog = new THREE.Fog(0xbfd6ea, 140, 560);
     this.camera = new THREE.PerspectiveCamera(62, 1, 0.1, 900);
     this.mirrorCam = new THREE.PerspectiveCamera(30, 3, 0.1, 600);
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x667755, 1.4));
@@ -37,7 +38,7 @@ export class DriveScene {
     const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
-    this.camera.fov = w / h < 1 ? 80 : 62;
+    this.camera.fov = w / h < 1 ? 72 : 50; // 縦方向の画角。広すぎると建物が小さく遠く見える
     this.camera.updateProjectionMatrix();
   }
 
@@ -100,7 +101,20 @@ export class DriveScene {
       const hw = roadHalfWidth(c, it.y - it.halfWidth - 3);
       strip(lineV, -hw, 0, -hw, 0, it.y - it.halfWidth - 3.45, it.y - it.halfWidth - 3, 0.02); // 停止線
       strip(lineV, 0, hw, 0, hw, it.y + it.halfWidth + 3, it.y + it.halfWidth + 3.45, 0.02);
-      for (let x = -690; x < 690; x += 10) if (Math.abs(x) > hw + 2) strip(lineV, x, x + 5, x, x + 5, it.y - 0.075, it.y + 0.075, 0.02);
+      const hwi = roadHalfWidth(c, it.y);
+      for (let x = -690; x < 690; x += 10) {
+        if (Math.abs(x) < hwi + 2 && Math.abs(x + 5) < hwi + 2) continue;
+        if (it.lanes === 2) {
+          strip(lineV, x, x + 10, x, x + 10, it.y - 0.075, it.y + 0.075, 0.02); // 片側2車線は中央線が実線
+          for (const sg of [-1, 1]) strip(lineV, x, x + 5, x, x + 5, it.y + sg * lw - 0.06, it.y + sg * lw + 0.06, 0.02);
+        } else strip(lineV, x, x + 5, x, x + 5, it.y - 0.075, it.y + 0.075, 0.02);
+        for (const sg of [-1, 1]) strip(lineV, x, x + 10, x, x + 10, it.y + sg * (it.halfWidth - 0.2) - 0.075, it.y + sg * (it.halfWidth - 0.2) + 0.075, 0.02);
+      }
+      // 交差道路側の停止線
+      for (const sg of [-1, 1]) {
+        const xs = sg * (hwi + 3);
+        strip(lineV, xs - 0.225, xs + 0.225, xs - 0.225, xs + 0.225, sg < 0 ? it.y : it.y - it.halfWidth, sg < 0 ? it.y + it.halfWidth : it.y, 0.02);
+      }
     }
     this.scene.add(mesh(lineV, mats.white));
 
@@ -109,28 +123,43 @@ export class DriveScene {
     const palette = { res: [0xe8dcc6, 0xd9c7a8, 0xc9b79c, 0xece6da, 0xb8a58a], city: [0x8e98a3, 0x7c8794, 0xa4acb3, 0x6f7b88, 0x9aa7b5] };
     const matCache = new Map<number, THREE.Material>();
     const matOf = (col: number) => { if (!matCache.has(col)) matCache.set(col, new THREE.MeshLambertMaterial({ color: col })); return matCache.get(col)!; };
+    const roofGeo = gableGeometry();
+    const floorLine = matOf(0x5a6672);
+    // 建物は材質ごとに1つのメッシュにまとめる（スマホでも描画が重くならないように）
+    const parts = new Map<THREE.Material, THREE.BufferGeometry[]>();
+    const o3 = new THREE.Object3D();
+    const put = (g: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, sx: number, sy: number, sz: number, rotY = 0) => {
+      o3.position.set(x, y, z); o3.scale.set(sx, sy, sz); o3.rotation.set(0, rotY, 0); o3.updateMatrix();
+      const gg = g.clone().applyMatrix4(o3.matrix);
+      if (!parts.has(mat)) parts.set(mat, []);
+      parts.get(mat)!.push(gg);
+    };
     c.buildings.forEach((b, i) => {
-      const city = b.h > 12;
-      const col = (city ? palette.city : palette.res)[i % 5];
-      const m = new THREE.Mesh(geo, matOf(col));
-      m.scale.set(b.x1 - b.x0, b.h, b.y1 - b.y0);
-      m.position.set((b.x0 + b.x1) / 2, b.h / 2, Z((b.y0 + b.y1) / 2));
-      this.scene.add(m);
-      if (!city) { // 屋根
-        const roof = new THREE.Mesh(geo, matOf(0x6b4a3a));
-        roof.scale.set(b.x1 - b.x0 + 0.6, 0.5, b.y1 - b.y0 + 0.6);
-        roof.position.set((b.x0 + b.x1) / 2, b.h + 0.25, Z((b.y0 + b.y1) / 2));
-        this.scene.add(roof);
-      } else { // 窓の帯
-        const win = matOf(0x3d4f63);
-        for (let h = 3; h < b.h - 1; h += 3.5) {
-          const band = new THREE.Mesh(geo, win);
-          band.scale.set(b.x1 - b.x0 + 0.08, 1.2, b.y1 - b.y0 + 0.08);
-          band.position.set((b.x0 + b.x1) / 2, h, Z((b.y0 + b.y1) / 2));
-          this.scene.add(band);
+      const office = b.kind === 'office';
+      const col = (office ? palette.city : palette.res)[i % 5];
+      const cx = (b.x0 + b.x1) / 2, cz = Z((b.y0 + b.y1) / 2), sx = b.x1 - b.x0, sz = b.y1 - b.y0;
+      put(geo, matOf(col), cx, b.h / 2, cz, sx, b.h, sz);
+      if (!office) {
+        // 切妻屋根（軒を少し出す）
+        const rm = matOf([0x6b4a3a, 0x4a5560, 0x7a3b30][i % 3]);
+        if (b.ridge === 'y') put(roofGeo, rm, cx, b.h, cz, sx + 0.8, b.roof, sz + 0.8);
+        else put(roofGeo, rm, cx, b.h, cz, sz + 0.8, b.roof, sx + 0.8, Math.PI / 2);
+        // 1階と2階の窓
+        for (const wy of [1.5, 4.3]) {
+          put(geo, matOf(0x50606e), cx, wy, cz, sx + 0.04, 0.9, sz * 0.5);
+          put(geo, matOf(0x50606e), cx, wy, cz, sx * 0.5, 0.9, sz + 0.04);
         }
+      } else {
+        // 各階の窓の帯（階高 3.4 m）
+        for (let h = 1.6; h < b.h - 1; h += 3.4)
+          put(geo, h < 2 ? floorLine : matOf(0x3d4f63), cx, h + 0.6, cz, sx + 0.08, 1.4, sz + 0.08);
       }
     });
+    for (const [mat, gs] of parts) {
+      const merged = mergeGeometries(gs, false);
+      gs.forEach((g) => g.dispose());
+      if (merged) this.scene.add(new THREE.Mesh(merged, mat));
+    }
     // 「建物なし」の区間には街路樹を少し
     const tree = new THREE.MeshLambertMaterial({ color: 0x4f7a3f });
     const cone = new THREE.ConeGeometry(1.6, 5, 7);
@@ -198,6 +227,21 @@ export class DriveScene {
     this.renderer.dispose();
     this.scene.traverse((o) => { const m = o as THREE.Mesh; if (m.geometry) m.geometry.dispose(); });
   }
+}
+
+/** 幅1・高さ1・奥行き1の切妻屋根（棟は Z 方向、底面が y=0） */
+function gableGeometry() {
+  const v = [
+    // 両側の斜面
+    -0.5, 0, 0.5, 0, 1, 0.5, 0, 1, -0.5, -0.5, 0, 0.5, 0, 1, -0.5, -0.5, 0, -0.5,
+    0.5, 0, 0.5, 0.5, 0, -0.5, 0, 1, -0.5, 0.5, 0, 0.5, 0, 1, -0.5, 0, 1, 0.5,
+    // 妻側の三角
+    -0.5, 0, 0.5, 0.5, 0, 0.5, 0, 1, 0.5, -0.5, 0, -0.5, 0, 1, -0.5, 0.5, 0, -0.5,
+  ];
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  g.computeVertexNormals();
+  return g;
 }
 
 function mesh(v: number[], mat: THREE.Material) {

@@ -120,7 +120,7 @@ function roofDelta(a: P2, b: P2, za: number, zb: number, bd: Building) {
   }
   const tm = (tIn + tOut) / 2;
   const d1 = L * tm, d2 = L * (1 - tm);
-  const H = bd.h;
+  const H = bd.h + bd.roof * 0.5; // 切妻屋根は平均の高さで近似
   return Math.hypot(d1, H - za) + Math.hypot(d2, H - zb) - Math.hypot(L, zb - za);
 }
 

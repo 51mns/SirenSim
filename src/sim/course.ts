@@ -3,8 +3,13 @@ import { DRIVING, AMBULANCE } from './assumptions';
 import type { Direction, Env, Settings } from './types';
 
 export interface Segment { y0: number; y1: number; lanes: 1 | 2; env: Env }
-/** 建物の平面形状（軸平行の矩形）と高さ */
-export interface Building { x0: number; x1: number; y0: number; y1: number; h: number }
+/** 建物の平面形状（軸平行の矩形）と高さ。h は軒（ビルは屋上）の高さ、roof は切妻屋根の棟までの高さ */
+export interface Building {
+  x0: number; x1: number; y0: number; y1: number; h: number;
+  kind: 'house' | 'office'; roof: number;
+  /** 切妻屋根の棟の向き（x: 棟が x 方向） */
+  ridge: 'x' | 'y';
+}
 export interface AmbulanceEvent {
   dir: Direction;
   speed: number;        // m/s（巡航）
@@ -14,7 +19,14 @@ export interface AmbulanceEvent {
   /** 時刻→経路上の位置（中心からの距離 s、負なら手前）の表 */
   table: { t0: number; dt: number; s: Float32Array };
 }
-export interface Intersection { y: number; halfWidth: number; event: AmbulanceEvent | null }
+export interface Intersection {
+  y: number;
+  /** 交差道路の片側の車線数（交差点ごとに 1 か 2） */
+  lanes: 1 | 2;
+  /** 交差道路の片側幅（中央線から車道端まで）[m] */
+  halfWidth: number;
+  event: AmbulanceEvent | null;
+}
 export interface Course {
   seed: number;
   length: number;
@@ -29,12 +41,14 @@ export function generateCourse(st: Settings): Course {
   const rng = makeRng(st.seed);
   const vOwn = st.ownSpeedKmh / 3.6;
 
-  // 交差点の位置
+  // 交差点の位置（間隔は 100〜200 m）
   const intersections: Intersection[] = [];
-  let y = 170;
+  const lw = DRIVING.laneWidth.value;
+  let y = 140;
   for (let i = 0; i < st.intersections; i++) {
-    intersections.push({ y, halfWidth: DRIVING.crossRoadHalfWidth.value, event: null });
-    y += rng.range(150, 240);
+    const lanes: 1 | 2 = rng.chance(0.5) ? 1 : 2;
+    intersections.push({ y, lanes, halfWidth: lanes * lw, event: null });
+    y += rng.range(100, 200);
   }
   const length = intersections[intersections.length - 1].y + 70;
 
@@ -53,23 +67,34 @@ export function generateCourse(st: Settings): Course {
   const course: Course = { seed: st.seed, length, segments, buildings: [], intersections };
   course.buildings = generateBuildings(course, rng);
 
-  // 救急車イベント
+  // 救急車イベント。接近方向は4方向を順番に混ぜて使い、同じコースで偏らないようにする
   const dirs: Direction[] = ['left', 'right', 'oncoming', 'behind'];
+  let bag: Direction[] = [];
+  const nextDir = (): Direction => {
+    if (st.direction !== 'random') return st.direction;
+    if (bag.length === 0) {
+      bag = dirs.slice();
+      for (let i = bag.length - 1; i > 0; i--) { const j = Math.floor(rng.next() * (i + 1)); [bag[i], bag[j]] = [bag[j], bag[i]]; }
+    }
+    return bag[bag.length - 1];
+  };
+  const useDir = () => { if (st.direction === 'random') bag.pop(); };
   let lastEnd = -Infinity;
   const eventIdx: number[] = [];
   for (let i = 0; i < intersections.length; i++) {
     const inter = intersections[i];
     const stopY = inter.y - inter.halfWidth - 3;
     const tReach = stopY / vOwn;
-    const want = st.mixEmpty ? rng.chance(0.65) : true;
-    const dir: Direction = st.direction === 'random' ? rng.pick(dirs) : st.direction;
+    const want = st.mixEmpty ? rng.chance(0.75) : true;
+    const dir = nextDir();
     const lead = AMBULANCE.spawnLead.value;
     let tCenter: number;
     if (dir === 'left' || dir === 'right') tCenter = tReach + rng.range(-0.5, 2.5);
     else tCenter = inter.y / vOwn + rng.range(-2, 2);
     const tStart = Math.max(1.5, tCenter - lead);
-    if (!want || tStart < lastEnd + 3) continue;
+    if (!want || tStart < lastEnd + 2) continue;
     const ev = makeEvent(dir, st.ambulanceSpeedKmh / 3.6, tCenter, tStart);
+    useDir();
     inter.event = ev;
     lastEnd = ev.tEnd;
     eventIdx.push(i);
@@ -77,7 +102,7 @@ export function generateCourse(st: Settings): Course {
   // 救急車が1台も来ないコースにはしない
   if (eventIdx.length === 0) {
     const inter = intersections[Math.min(1, intersections.length - 1)];
-    const dir: Direction = st.direction === 'random' ? rng.pick(dirs) : st.direction;
+    const dir = nextDir();
     const tReach = (inter.y - inter.halfWidth - 3) / vOwn;
     const tCenter = dir === 'left' || dir === 'right' ? tReach + 1 : inter.y / vOwn;
     inter.event = makeEvent(dir, st.ambulanceSpeedKmh / 3.6, tCenter, Math.max(1.5, tCenter - AMBULANCE.spawnLead.value));
@@ -88,7 +113,7 @@ export function generateCourse(st: Settings): Course {
 function makeEvent(dir: Direction, speed: number, tCenter: number, tStart: number): AmbulanceEvent {
   const crossing = dir === 'left' || dir === 'right';
   const slow = crossing ? AMBULANCE.slowInIntersection.value : 1;
-  const tEnd = tCenter + (crossing ? 10 : 8);
+  const tEnd = tCenter + (crossing ? 8 : 6);
   // v(s): 交差点の中心付近で減速するなめらかな速度分布
   const v = (s: number) => speed * (1 - (1 - slow) * Math.exp(-((s / 22) ** 2)));
   const dt = 0.05;
@@ -161,43 +186,96 @@ export function roadHalfWidth(course: Course, y: number): number {
   return w;
 }
 
+/**
+ * 建物を並べる。寸法は日本の市街地のおおよその値（仮定）:
+ * - 住宅: 敷地の間口 9〜13 m、建物の幅 7〜10 m、奥行き 7〜10 m、2階建てで軒 5.5〜6.5 m、棟まで +1.5〜2.5 m、道路から 1.5〜4 m 下がる
+ * - ビル: 間口 12〜28 m、奥行き 12〜22 m、高さは階数×3.4 m（多くは5〜11階で約18〜38 m、ときどき3〜4階）、道路から 0.5〜2 m
+ * 本線の両側に加えて、交差道路の両側にも交差点から 160 m まで並べる。
+ */
 function generateBuildings(course: Course, rng: ReturnType<typeof makeRng>): Building[] {
   const out: Building[] = [];
   const sw = DRIVING.sidewalk.value;
-  const nearInter = (y0: number, y1: number) => course.intersections.some(
-    (i) => y1 > i.y - i.halfWidth - sw - 0.5 && y0 < i.y + i.halfWidth + sw + 0.5);
+
+  /** 道路に面した1棟ぶんの寸法 */
+  const lot = (env: Env) => {
+    if (env === 'city') {
+      const floors = rng.chance(0.2) ? Math.floor(rng.range(3, 5)) : Math.floor(rng.range(5, 12));
+      const lotW = rng.range(12, 28);
+      return { lotW, w: lotW - rng.range(0, 1.2), depth: rng.range(12, 22), setback: rng.range(0.5, 2),
+        h: floors * 3.4 + 0.6, roof: 0, kind: 'office' as const };
+    }
+    const lotW = rng.range(9, 13);
+    return { lotW, w: Math.min(lotW - 1.5, rng.range(7, 10)), depth: rng.range(7, 10), setback: rng.range(1.5, 4),
+      h: rng.range(5.5, 6.5), roof: rng.range(1.5, 2.5), kind: 'house' as const };
+  };
+
+  // 本線の両側
+  const edgeOf = (i: Intersection) => [i.y - i.halfWidth - sw - 0.5, i.y + i.halfWidth + sw + 0.5];
   for (const side of [-1, 1] as const) {
     let y = -120;
     while (y < course.length + 220) {
       const env = segmentAt(course, y).env;
       if (env === 'none') { y += 6; continue; }
-      const city = env === 'city';
-      const width = city ? rng.range(14, 30) : rng.range(8, 12);
-      const gap = city ? rng.range(0, 1.5) : rng.range(1.5, 4);
-      let y0 = y, y1 = y + width;
+      const L = lot(env);
+      let y0 = y, y1 = y + L.lotW;
       // 交差点にかからないように切る
-      const inter = course.intersections.find(
-        (i) => y1 > i.y - i.halfWidth - sw - 0.5 && y0 < i.y + i.halfWidth + sw + 0.5);
+      const inter = course.intersections.find((i) => { const [e0, e1] = edgeOf(i); return y1 > e0 && y0 < e1; });
       if (inter) {
-        const edge0 = inter.y - inter.halfWidth - sw - 0.5;
-        const edge1 = inter.y + inter.halfWidth + sw + 0.5;
-        if (y0 < edge0 && edge0 - y0 > 4) y1 = edge0;
-        else { y = edge1; continue; }
+        const [e0, e1] = edgeOf(inter);
+        if (y0 < e0 && e0 - y0 > 6) y1 = e0;
+        else { y = e1; continue; }
       }
       // 区間の途中で環境が変わったら、そこで止める
-      const endEnv = segmentAt(course, y1).env;
-      if (endEnv !== env) { const seg = segmentAt(course, y0); y1 = Math.min(y1, seg.y1); }
-      if (y1 - y0 >= 4 && !nearInter(y0, y1)) {
+      if (segmentAt(course, y1).env !== env) y1 = Math.min(y1, segmentAt(course, y0).y1);
+      const lotLen = y1 - y0;
+      const bw = Math.min(L.w, lotLen - (L.kind === 'house' ? 1.2 : 0));
+      if (bw >= 5) {
         let maxW = 0;
         for (let yy = y0; yy <= y1; yy += 2) maxW = Math.max(maxW, roadHalfWidth(course, yy));
-        const setback = city ? rng.range(0.3, 1.2) : rng.range(1, 2.5);
-        const depth = city ? rng.range(15, 26) : rng.range(8, 11);
-        const near = maxW + sw + setback;
-        const h = city ? rng.range(14, 42) : rng.range(6, 9);
-        if (side > 0) out.push({ x0: near, x1: near + depth, y0, y1, h });
-        else out.push({ x0: -near - depth, x1: -near, y0, y1, h });
+        const near = maxW + sw + L.setback;
+        // 住宅は敷地の中で少しずらす。交差点の角の建物は角に寄せる
+        const atCorner = inter !== undefined;
+        const by0 = L.kind === 'house' && !atCorner ? y0 + (lotLen - bw) / 2 : (atCorner ? y1 - bw : y0);
+        const b: Building = { x0: 0, x1: 0, y0: by0, y1: by0 + bw, h: L.h, roof: L.roof, kind: L.kind,
+          ridge: bw >= L.depth ? 'y' : 'x' };
+        if (side > 0) { b.x0 = near; b.x1 = near + L.depth; } else { b.x0 = -near - L.depth; b.x1 = -near; }
+        out.push(b);
       }
-      y = y1 + gap;
+      y = y1;
+    }
+  }
+
+  // 交差道路の両側
+  const mainRow = out.slice();
+  for (const it of course.intersections) {
+    const env = segmentAt(course, it.y).env;
+    if (env === 'none') continue;
+    for (const qx of [-1, 1] as const) for (const qy of [-1, 1] as const) {
+      const yEdge = it.y + qy * (it.halfWidth + sw);
+      // 角にある本線側の建物より外から並べる
+      let xStart = roadHalfWidth(course, it.y) + sw + 2;
+      for (const b of mainRow) {
+        const xs = qx > 0 ? b.x1 : -b.x0;
+        if (qx > 0 ? b.x0 <= 0 : b.x1 >= 0) continue;
+        const yMid = (b.y0 + b.y1) / 2;
+        if (qy * (yMid - it.y) <= 0 || Math.abs(yMid - it.y) > it.halfWidth + sw + 32) continue;
+        xStart = Math.max(xStart, xs);
+      }
+      let x = xStart + rng.range(0.5, 2.5);
+      while (x < 160) {
+        const L = lot(env);
+        const bw = L.w;
+        const bx0 = L.kind === 'house' ? x + (L.lotW - bw) / 2 : x;
+        const nearY = yEdge + qy * L.setback, farY = nearY + qy * L.depth;
+        const b: Building = {
+          x0: qx > 0 ? bx0 : -(bx0 + bw), x1: qx > 0 ? bx0 + bw : -bx0,
+          y0: Math.min(nearY, farY), y1: Math.max(nearY, farY), h: L.h, roof: L.roof, kind: L.kind,
+          ridge: bw >= L.depth ? 'x' : 'y',
+        };
+        // 隣の交差点の建物と重ならないようにする
+        if (!out.some((o) => o.x0 < b.x1 && o.x1 > b.x0 && o.y0 < b.y1 && o.y1 > b.y0)) out.push(b);
+        x += L.lotW;
+      }
     }
   }
   return out;

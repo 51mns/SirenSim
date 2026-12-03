@@ -102,11 +102,10 @@ export const DRIVING = {
   resumeAccel: A(1.5, 'ブレーキ解除後の加速度 [m/s²]'),
   laneWidth: A(3.25, '車線幅 [m]'),
   sidewalk: A(2.5, '歩道幅 [m]'),
-  crossRoadHalfWidth: A(3.25, '交差道路の片側幅 [m]（片側1車線）'),
 };
 
 /** 救急車の挙動 */
 export const AMBULANCE = {
   slowInIntersection: A(0.6, '交差点進入時に速度をこの倍率まで落とす（徐行）'),
-  spawnLead: A(28, '救急車が交差点（または自車）に到達する何秒前からサイレンを鳴らすか [s]'),
+  spawnLead: A(18, '救急車が交差点（または自車）に到達する何秒前からサイレンを鳴らすか [s]'),
 };
