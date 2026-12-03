@@ -1,0 +1,73 @@
+import { radiationGain, diffractionLoss, computePath, segmentThroughRect } from '../src/sim/acoustics';
+import { CAR_MODELS } from '../src/sim/assumptions';
+import { generateCourse } from '../src/sim/course';
+import { DEFAULT_SETTINGS } from '../src/sim/types';
+import { Run } from '../src/sim/run';
+import { DEFAULT_FRACTIONS } from '../src/sim/noise';
+import { makeNoise } from '../src/sim/spectra';
+
+let failed = 0;
+const ok = (cond: boolean, msg: string) => { console.log(`${cond ? 'ok  ' : 'FAIL'} ${msg}`); if (!cond) failed++; };
+
+// 1. 干渉: 2つのスピーカー（30cm間隔）が打ち消し合う角度
+const src = { x: 0, y: 0, hx: 0, hy: 1 };
+function nullAngle(f: number) {
+  let best = 0, bestG = Infinity;
+  for (let a = 5; a <= 85; a += 0.1) {
+    const r = a * Math.PI / 180, R = 100;
+    // スピーカー前面中心から見た方向（スピーカーは y=2.3 にある）
+    const g = radiationGain(src, { x: -Math.sin(r) * R, y: 2.3 + Math.cos(r) * R }, 0.5, f);
+    if (g < bestG) { bestG = g; best = a; }
+  }
+  return { best, bestG };
+}
+const n960 = nullAngle(960), n770 = nullAngle(770);
+ok(Math.abs(n960.best - 36.6) < 0.8, `960Hz の打ち消し角 ${n960.best.toFixed(1)}°（理論値 約36〜37°）`);
+ok(Math.abs(n770.best - 47.9) < 0.8, `770Hz の打ち消し角 ${n770.best.toFixed(1)}°（理論値 約47〜48°）`);
+ok(n960.bestG < 0.05, `打ち消し角での倍率が十分小さい (${(20 * Math.log10(n960.bestG)).toFixed(1)} dB)`);
+
+// 2. 正面20mで90dB
+const car = CAR_MODELS[1];
+const p20 = computePath(src, { x: 0, y: 2.3 + 20, hx: 0, hy: -1 }, [], { car, window: 'closed' });
+ok(Math.abs(p20.outHigh - 90) < 0.5, `正面20mの車外音圧 ${p20.outHigh.toFixed(1)} dB`);
+
+// 3. 回折減衰は N=0 の前後で連続
+ok(Math.abs(diffractionLoss(-1e-4) - diffractionLoss(1e-4)) < 0.1, `N=0 付近で連続 (${diffractionLoss(-1e-4).toFixed(2)} / ${diffractionLoss(1e-4).toFixed(2)})`);
+ok(diffractionLoss(-0.25) === 0 && diffractionLoss(1) > 12 && diffractionLoss(1) < 15, `N=1 で約13dB (${diffractionLoss(1).toFixed(1)})`);
+
+// 4. 建物の陰に入ると減衰し、角の付近で連続的に変わる
+const bld = [{ x0: 5, x1: 25, y0: 5, y1: 25, h: 30 }];
+ok(segmentThroughRect({ x: 0, y: 0 }, { x: 30, y: 30 }, bld[0]) > 0, '対角線は建物を通る');
+let prev: number | null = null, maxJump = 0;
+for (let x = -10; x <= 60; x += 0.25) {
+  const amb = { x, y: 30, hx: -1, hy: 0 };
+  const pr = computePath(amb, { x: 0, y: 0, hx: 0, hy: 1 }, bld, { car, window: 'closed' });
+  if (prev !== null) maxJump = Math.max(maxJump, Math.abs(pr.outHigh - prev));
+  prev = pr.outHigh;
+}
+ok(maxJump < 2.5, `救急車が建物の陰を横切るとき、0.25mごとの音圧変化の最大 ${maxJump.toFixed(2)} dB`);
+const shadow = computePath({ x: 50, y: 30, hx: -1, hy: 0 }, { x: 0, y: 0, hx: 0, hy: 1 }, bld, { car, window: 'closed' });
+ok(shadow.kind !== 'direct' && shadow.occlusionDb > 8, `陰の中では ${shadow.kind}、減衰 ${shadow.occlusionDb.toFixed(1)} dB`);
+
+// 5. 窓を開けると車内のサイレンが大きくなる
+const closed = computePath(src, { x: 3, y: 40, hx: 0, hy: 1 }, [], { car, window: 'closed' });
+const open = computePath(src, { x: 3, y: 40, hx: 0, hy: 1 }, [], { car, window: 'open' });
+ok(open.inHigh - closed.inHigh > 12, `窓全開で車内のサイレンが ${(open.inHigh - closed.inHigh).toFixed(1)} dB 大きい`);
+
+// 6. コースは同じシードで同じになる
+const c1 = generateCourse(DEFAULT_SETTINGS), c2 = generateCourse(DEFAULT_SETTINGS);
+ok(JSON.stringify(c1.buildings) === JSON.stringify(c2.buildings) && c1.intersections.length === 5, '同じシードで同じコース');
+ok(c1.intersections.some((i) => i.event), `救急車イベントあり (${c1.intersections.filter((i) => i.event).map((i) => i.event!.dir).join(', ')})`);
+
+// 7. ブレーキを踏まずに最後まで走れる
+const run = new Run(c1, DEFAULT_SETTINGS, DEFAULT_FRACTIONS);
+let frames = 0;
+while (!run.finished && frames < 100000) { run.step(1 / 60, 0); frames++; }
+const log = run.log();
+ok(run.finished && log.frames.length > 100, `走行完了 ${run.t.toFixed(1)} 秒, フレーム ${log.frames.length}`);
+for (const e of log.events) console.log('    ', e.dir, 'detect', e.tDetect?.toFixed(1), 'center', e.tCenter.toFixed(1), 'margin', e.stopMargin?.toFixed(1), 'contact', e.contact);
+const sr = 44100; const road = makeNoise('road', sr, 2);
+console.log('     band fraction road', road.bandFractionDb.toFixed(1), 'wind', makeNoise('wind', sr, 2).bandFractionDb.toFixed(1),
+  'ac', makeNoise('ac', sr, 2).bandFractionDb.toFixed(1), 'rain', makeNoise('rain', sr, 2).bandFractionDb.toFixed(1));
+
+if (failed) { console.log(`${failed} failed`); process.exit(1); } else console.log('all passed');

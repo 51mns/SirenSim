@@ -1,0 +1,388 @@
+import './style.css';
+import { AudioEngine } from './audio/engine';
+import { DriveScene } from './render/scene';
+import { generateCourse, type Course } from './sim/course';
+import { Run, type RunLog } from './sim/run';
+import { randomSeed } from './sim/rng';
+import { computePath } from './sim/acoustics';
+import * as A from './sim/assumptions';
+import { DEFAULT_SETTINGS, DIRECTION_LABEL, type Settings } from './sim/types';
+import { drawGraph, drawMap, eventSummary, explain } from './ui/results';
+import { toCsv } from './ui/export';
+
+const app = document.getElementById('app')!;
+let engine: AudioEngine | null = null;
+let volumeDb = Number(localStorage.getItem('sirensim.volume') ?? '18');
+let settings: Settings = loadSettings();
+let lastLog: RunLog | null = null;
+let lastCourse: Course | null = null;
+let compareLog: RunLog | null = null;
+
+// ---------- 設定 ----------
+function loadSettings(): Settings {
+  const st: Settings = { ...DEFAULT_SETTINGS, seed: randomSeed() };
+  try { Object.assign(st, JSON.parse(localStorage.getItem('sirensim.settings') ?? '{}')); } catch { /* 無視 */ }
+  const q = new URLSearchParams(location.search);
+  for (const k of Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[]) {
+    const v = q.get(k); if (v === null) continue;
+    const d = DEFAULT_SETTINGS[k];
+    (st as unknown as Record<string, unknown>)[k] = typeof d === 'number' ? Number(v) : typeof d === 'boolean' ? v === '1' : (/^\d+$/.test(v) ? Number(v) : v);
+  }
+  return st;
+}
+function saveSettings() { localStorage.setItem('sirensim.settings', JSON.stringify(settings)); }
+function settingsUrl() {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(settings)) q.set(k, typeof v === 'boolean' ? (v ? '1' : '0') : String(v));
+  return `${location.origin}${location.pathname}?${q}`;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, string> = {}, html = ''): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (html) e.innerHTML = html;
+  return e;
+}
+function toast(msg: string) {
+  const t = el('div', { class: 'toast' }, msg); document.body.append(t); setTimeout(() => t.remove(), 2200);
+}
+
+function seg<T extends string | number | boolean>(opts: [T, string][], get: () => T, set: (v: T) => void) {
+  const box = el('div', { class: 'seg' });
+  const render = () => box.querySelectorAll('button').forEach((b, i) => b.classList.toggle('on', opts[i][0] === get()));
+  for (const [v, label] of opts) {
+    const b = el('button', { type: 'button' }, label);
+    b.onclick = () => { set(v); render(); saveSettings(); };
+    box.append(b);
+  }
+  render(); return box;
+}
+function select<T extends string | number>(opts: [T, string][], get: () => T, set: (v: T) => void) {
+  const s = el('select');
+  opts.forEach(([v, label], i) => { const o = el('option', { value: String(i) }, label); if (v === get()) o.selected = true; s.append(o); });
+  s.onchange = () => { set(opts[Number(s.value)][0]); saveSettings(); };
+  return s;
+}
+function slider(min: number, max: number, step: number, get: () => number, set: (v: number) => void, unit: string) {
+  const wrap = el('span', { class: 'ctl' });
+  const r = el('input', { type: 'range', min: String(min), max: String(max), step: String(step) }) as HTMLInputElement;
+  r.value = String(get());
+  const v = el('span', { class: 'val' }, `${get()} ${unit}`);
+  r.oninput = () => { set(Number(r.value)); v.textContent = `${r.value} ${unit}`; saveSettings(); };
+  wrap.append(r, v); return wrap;
+}
+function row(label: string, ctl: HTMLElement) {
+  const r = el('div', { class: 'row' }); r.append(el('label', {}, label));
+  const c = ctl.classList.contains('ctl') ? ctl : (() => { const w = el('span', { class: 'ctl' }); w.append(ctl); return w; })();
+  r.append(c); return r;
+}
+
+function showSettings() {
+  stopLoop();
+  app.innerHTML = '';
+  const page = el('div', { class: 'page' });
+  page.append(el('h1', {}, '救急車サイレン聴取シミュレーター'));
+  page.append(el('p', { class: 'lead' },
+    '自車は設定した速度でまっすぐ走ります。救急車のサイレンに気づいたら、右のスライダーを下に引いてブレーキをかけてください。'
+    + '道路の車線数や建物は走りながら変わります。<b>ヘッドホンかイヤホンを使ってください。</b>'));
+
+  const g = el('div', { class: 'grid' });
+  const c1 = el('div', { class: 'card' }); c1.append(el('h2', {}, '走行条件（最初に決める）'));
+  c1.append(row('車種', select(A.CAR_MODELS.map((c) => [c.id, c.label] as [string, string]), () => settings.carId, (v) => (settings.carId = v))));
+  c1.append(row('自車速度', slider(20, 60, 5, () => settings.ownSpeedKmh, (v) => (settings.ownSpeedKmh = v), 'km/h')));
+  c1.append(row('救急車速度', slider(20, 80, 5, () => settings.ambulanceSpeedKmh, (v) => (settings.ambulanceSpeedKmh = v), 'km/h')));
+  c1.append(row('運転席の窓', seg([['closed', '全閉'], ['half', '半開'], ['open', '全開']], () => settings.window, (v) => (settings.window = v))));
+  c1.append(row('音楽', seg([['off', 'OFF'], ['low', '小'], ['mid', '中'], ['high', '大']], () => settings.music, (v) => (settings.music = v))));
+  c1.append(row('エアコン', seg([['off', 'OFF'], ['low', '弱'], ['mid', '中'], ['high', '強']], () => settings.ac, (v) => (settings.ac = v))));
+
+  const c2 = el('div', { class: 'card' }); c2.append(el('h2', {}, '道路と救急車'));
+  c2.append(row('救急車の接近方向', select([['random', 'ランダム'], ['oncoming', '対向車線'], ['right', '右方向'], ['left', '左方向'], ['behind', '後方']],
+    () => settings.direction, (v) => (settings.direction = v))));
+  c2.append(row('周辺環境', select([['mixed', '走行中に変化'], ['none', '建物なし'], ['residential', '住宅街'], ['city', 'ビル街']],
+    () => settings.envMode, (v) => (settings.envMode = v))));
+  c2.append(row('車線', select([['mixed', '走行中に変化'], [1, '片側1車線'], [2, '片側2車線']] as [Settings['lanesMode'], string][],
+    () => settings.lanesMode, (v) => (settings.lanesMode = v))));
+  c2.append(row('路面', seg([['normal', '一般'], ['rough', '粗い'], ['wet', '濡れ']], () => settings.surface, (v) => (settings.surface = v))));
+  c2.append(row('天候', seg([[false, '晴れ'], [true, '雨']], () => settings.rain, (v) => (settings.rain = v))));
+  c2.append(row('交差点の数', seg([[3, '3'], [5, '5'], [8, '8']], () => settings.intersections, (v) => (settings.intersections = v))));
+  c2.append(row('救急車が来ない交差点も混ぜる', seg([[true, 'はい'], [false, 'いいえ']], () => settings.mixEmpty, (v) => (settings.mixEmpty = v))));
+
+  const c3 = el('div', { class: 'card' }); c3.append(el('h2', {}, '音量と再現'));
+  const vol = slider(-6, 36, 1, () => volumeDb, (v) => { volumeDb = v; localStorage.setItem('sirensim.volume', String(v)); engine?.setVolumeDb(v); }, 'dB');
+  c3.append(row('再生音量', vol));
+  const test = el('button', { class: 'btn small', type: 'button' }, '音量テスト（4秒）');
+  test.onclick = () => volumeTest();
+  c3.append(row('', test));
+  const seedIn = el('input', { type: 'number', value: String(settings.seed) }) as HTMLInputElement;
+  seedIn.onchange = () => { settings.seed = Math.max(0, Math.floor(Number(seedIn.value) || 0)); saveSettings(); };
+  const dice = el('button', { class: 'btn small', type: 'button' }, '別の道');
+  dice.onclick = () => { settings.seed = randomSeed(); seedIn.value = String(settings.seed); saveSettings(); };
+  const sw = el('span', { class: 'ctl' }); sw.append(seedIn, dice);
+  c3.append(row('道の番号（シード）', sw));
+  c3.append(el('p', { class: 'note' }, '同じ番号なら同じ道・同じタイミングで救急車が来ます。音量テストで、車内の音が普段の運転と同じくらいに聞こえるよう合わせると比較しやすくなります。'));
+
+  g.append(c1, c2, c3);
+  page.append(g);
+
+  const act = el('div', { class: 'actions' });
+  const go = el('button', { class: 'btn primary', type: 'button' }, '走行開始');
+  go.onclick = () => startDrive(null);
+  const copy = el('button', { class: 'btn', type: 'button' }, '設定をコピー');
+  copy.onclick = async () => { try { await navigator.clipboard.writeText(settingsUrl()); toast('この設定のURLをコピーしました'); } catch { prompt('URL', settingsUrl()); } };
+  act.append(go, copy);
+  page.append(act);
+  page.append(assumptionsBlock());
+  page.append(el('p', { class: 'note' },
+    'サイレン音はプログラムで合成しています（ピー 960Hz／ポー 770Hz）。物理モデルの多くは仮定値で、実測データで置き換えられるようにしています。'
+    + ' <a href="https://github.com/51mns/SirenSim">ソースコード（GitHub）</a>'));
+  app.append(page);
+}
+
+function assumptionsBlock() {
+  const d = el('details');
+  d.append(el('summary', {}, '使っている数値（仮定値と参考値）'));
+  const t = el('table', { class: 'assump' });
+  const add = (name: string, p: A.Param<unknown>) => {
+    const tr = el('tr');
+    tr.append(el('td', {}, name), el('td', {}, Array.isArray(p.value) ? p.value.join(', ') : String(p.value)),
+      el('td', {}, `<span class="tag ${p.source}">${p.source === 'assumed' ? '仮定' : '参考'}</span> ${p.note}`));
+    t.append(tr);
+  };
+  for (const [group, obj] of Object.entries({ サイレン: A.SIREN, 回折: A.DIFFRACTION, 聴取者: A.LISTENER, 車内騒音: A.NOISE, 聴覚: A.HEARING, 走行: A.DRIVING, 救急車: A.AMBULANCE }))
+    for (const [k, v] of Object.entries(obj)) if (v && typeof v === 'object' && 'source' in v) add(`${group}: ${k}`, v as A.Param<unknown>);
+  add('空気吸収', A.AIR_ABSORPTION_1K);
+  add('窓: 反対側の追加減衰', A.WINDOW.farSidePenalty);
+  const tr = el('tr'); tr.append(el('td', {}, '車種ごとの遮音・騒音'), el('td', {}, A.CAR_MODELS.map((c) => `${c.label} ${c.tl1k}dB`).join(' / ')),
+    el('td', {}, '<span class="tag assumed">仮定</span> 実車の周波数別遮音データに置き換える予定')); t.append(tr);
+  d.append(t); return d;
+}
+
+// ---------- 音量テスト ----------
+async function ensureEngine() {
+  if (!engine) engine = new AudioEngine();
+  await engine.start(settings.surface);
+  engine.setVolumeDb(volumeDb);
+  return engine;
+}
+async function volumeTest() {
+  const eng = await ensureEngine();
+  const run = new Run(generateCourse(settings), settings, eng.fractions);
+  const n = run.noise();
+  eng.updateNoise(n, settings.surface, run.car.cylinders, settings.music !== 'off');
+  eng.setMotorSpeed(settings.ownSpeedKmh);
+  const path = computePath({ x: 1.6, y: 60, hx: 0, hy: -1 }, { x: -1.3, y: 0, hx: 0, hy: 1 }, [], { car: run.car, window: settings.window });
+  let k = 0;
+  const id = setInterval(() => { eng.updateSiren(path, 0.1); if (++k > 40) { clearInterval(id); eng.silence(); } }, 100);
+  toast('車内の音と、60m前方のサイレン（見通しあり）を再生しています');
+}
+
+// ---------- 走行 ----------
+let raf = 0;
+function stopLoop() { cancelAnimationFrame(raf); raf = 0; }
+
+async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
+  const st = replaySettings ?? settings;
+  const eng = await ensureEngine();
+  const course = replayOf && lastCourse ? lastCourse : generateCourse(st);
+  const run = new Run(course, st, eng.fractions, replayOf);
+  app.innerHTML = '';
+  const root = el('div', { id: 'drive' });
+  const canvas = el('canvas', { id: 'view' });
+  root.append(canvas, el('div', { class: 'dash' }));
+  const hud = el('div', { class: 'hud' }, `<div class="speed"><span id="spd">0</span><small>km/h</small></div>
+    <div class="gear"><b>D</b>自動直進</div><div class="sub" id="sub"></div>`);
+  const brake = el('div', { class: 'brake' }, `<div class="lbl">ブレーキ</div><div class="track"><div class="fill"></div><div class="knob"></div></div>
+    <div class="lbl" id="bpct">0%</div>`);
+  const quit = el('button', { class: 'quit', type: 'button' }, '中止');
+  const top = el('div', { class: 'topbar' });
+  top.style.left = '80px';
+  if (replayOf) top.append(el('span', { class: 'pill' }, '同じ走行を別の条件で再生中（ブレーキは記録どおり）'));
+  root.append(hud, brake, quit, top);
+  const rotate = el('div', { class: 'overlay rotate' }, 'スマートフォンは横向きにすると見やすくなります');
+  rotate.onclick = () => rotate.remove();
+  root.append(rotate);
+  app.append(root);
+
+  const scene = new DriveScene(canvas, course);
+  const onResize = () => scene.resize();
+  window.addEventListener('resize', onResize);
+
+  // ブレーキ入力（縦スライド。下に引くほど強い。指を離すと解除）
+  const track = brake.querySelector('.track') as HTMLElement;
+  const fill = brake.querySelector('.fill') as HTMLElement;
+  const knob = brake.querySelector('.knob') as HTMLElement;
+  let brakeIn = 0, pointer: number | null = null, keyHeld = false;
+  const fromY = (cy: number) => { const r = track.getBoundingClientRect(); return Math.max(0, Math.min(1, (cy - r.top) / r.height)); };
+  track.addEventListener('pointerdown', (ev) => { if (replayOf) return; pointer = ev.pointerId; track.setPointerCapture(ev.pointerId); brakeIn = fromY(ev.clientY); ev.preventDefault(); });
+  track.addEventListener('pointermove', (ev) => { if (ev.pointerId === pointer) brakeIn = fromY(ev.clientY); });
+  const release = (ev: PointerEvent) => { if (ev.pointerId === pointer) { pointer = null; brakeIn = 0; } };
+  track.addEventListener('pointerup', release); track.addEventListener('pointercancel', release);
+  const kd = (ev: KeyboardEvent) => { if (ev.code === 'Space' || ev.code === 'ArrowDown') { keyHeld = true; ev.preventDefault(); } };
+  const ku = (ev: KeyboardEvent) => { if (ev.code === 'Space' || ev.code === 'ArrowDown') { keyHeld = false; if (pointer === null) brakeIn = 0; } };
+  window.addEventListener('keydown', kd); window.addEventListener('keyup', ku);
+
+  const spd = hud.querySelector('#spd')!, sub = hud.querySelector('#sub')!, bpct = brake.querySelector('#bpct')!;
+  let last = performance.now();
+  let paused = false;
+  const cleanup = () => {
+    stopLoop(); window.removeEventListener('resize', onResize);
+    window.removeEventListener('keydown', kd); window.removeEventListener('keyup', ku);
+    document.removeEventListener('visibilitychange', onVis);
+    scene.dispose(); eng.silence();
+  };
+  const onVis = () => {
+    if (document.hidden && !paused) {
+      paused = true; stopLoop(); eng.silence();
+      const ov = el('div', { class: 'overlay' }, '一時停止中<br>');
+      const b = el('button', { class: 'btn', type: 'button' }, '再開'); ov.append(b); root.append(ov);
+      b.onclick = () => { ov.remove(); paused = false; last = performance.now(); raf = requestAnimationFrame(loop); };
+    }
+  };
+  document.addEventListener('visibilitychange', onVis);
+  quit.onclick = () => { cleanup(); showSettings(); };
+
+  const loop = (now: number) => {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (keyHeld) brakeIn = Math.min(1, brakeIn + dt * 1.6);
+    const fr = run.step(dt, brakeIn);
+    // 音
+    const n = run.noise();
+    eng.updateNoise(n, st.surface, run.car.cylinders, st.music !== 'off');
+    eng.setMotorSpeed(fr.v * 3.6);
+    if (fr.path) eng.updateSiren(fr.path, dt); else eng.sirenStop();
+    // 画面
+    scene.render(run.ownX, fr.y, fr.amb, fr.t);
+    const b = replayOf ? fr.brake : brakeIn;
+    fill.style.height = `${b * 100}%`; knob.style.top = `${b * 100}%`;
+    bpct.textContent = `${Math.round(b * 100)}%`;
+    spd.textContent = String(Math.round(fr.v * 3.6));
+    const decel = b * A.DRIVING.maxDecel.value;
+    const dist = decel > 0.05 ? (fr.v * fr.v) / (2 * decel) : null;
+    sub.textContent = `減速度 ${decel.toFixed(2)} m/s²` + (dist !== null ? `・制動距離 ${dist.toFixed(1)} m` : '');
+    if (run.finished) {
+      const log = run.log();
+      cleanup();
+      if (replayOf) { compareLog = log; showResults(lastLog!, course, compareLog); }
+      else { lastLog = log; lastCourse = course; compareLog = null; showResults(log, course, null); }
+      return;
+    }
+    raf = requestAnimationFrame(loop);
+  };
+  raf = requestAnimationFrame(loop);
+}
+
+// ---------- 結果 ----------
+function showResults(log: RunLog, course: Course, compare: RunLog | null) {
+  app.innerHTML = '';
+  const page = el('div', { class: 'page' });
+  const st = log.settings;
+  const car = A.CAR_MODELS.find((c) => c.id === st.carId)!;
+  page.append(el('h1', {}, '走行結果'));
+  const winLabel = { closed: '全閉', half: '半開', open: '全開' }[st.window];
+  page.append(el('p', { class: 'lead' }, `${car.label}・${st.ownSpeedKmh} km/h・窓${winLabel}・音楽${{ off: 'OFF', low: '小', mid: '中', high: '大' }[st.music]}`
+    + `・道の番号 ${st.seed}。救急車が来たのは ${log.events.length} か所、救急車がいないときのブレーキは ${log.falseBrakes} 回でした。`));
+  if (compare) {
+    const cs = compare.settings; const cc = A.CAR_MODELS.find((c) => c.id === cs.carId)!;
+    page.append(el('p', { class: 'note' }, `点線は同じ走行を「${cc.label}・窓${{ closed: '全閉', half: '半開', open: '全開' }[cs.window]}・音楽${{ off: 'OFF', low: '小', mid: '中', high: '大' }[cs.music]}・エアコン${{ off: 'OFF', low: '弱', mid: '中', high: '強' }[cs.ac]}」で聞いたときのサイレンです。`));
+  }
+  if (log.events.length === 0) page.append(el('p', {}, '途中で中止したため、救急車の記録がありません。'));
+
+  const tabs = el('div', { class: 'tabs' });
+  const body = el('div');
+  page.append(tabs, body);
+  let current = 0;
+  const renderEvent = () => {
+    tabs.querySelectorAll('button').forEach((b, i) => b.classList.toggle('on', i === current));
+    const e = log.events[current];
+    body.innerHTML = '';
+    const card = el('div', { class: 'card' });
+    const sm = el('div', { class: 'summary' });
+    for (const r of eventSummary(e)) { const d = el('div', { class: r.tone ?? '' }); d.append(el('div', { class: 'k' }, r.label), el('div', { class: 'v' }, r.value)); sm.append(d); }
+    card.append(sm, el('p', { class: 'explain' }, explain(log, e)));
+    const charts = el('div', { class: 'charts' });
+    const left = el('div'); const right = el('div');
+    const map = el('canvas', { class: 'chart' }); const graph = el('canvas', { class: 'chart' });
+    left.append(el('h2', {}, '俯瞰マップ（音の通り道）'), map,
+      el('div', { class: 'legend' }, '<span><i style="background:var(--path-direct)"></i>直接音</span><span><i style="background:var(--path-diffracted)"></i>建物の角を回り込む音</span><span><i style="background:var(--path-blocked)"></i>建物に遮られた直線</span><span><i style="background:var(--own)"></i>自車</span><span><i style="background:var(--siren)"></i>救急車</span>'));
+    const scrub = el('div', { class: 'scrub' });
+    const play = el('button', { class: 'btn small', type: 'button' }, '▶ 再生');
+    const range = el('input', { type: 'range', min: String(e.tStart), max: String(Math.min(e.tEnd, log.frames[log.frames.length - 1].t)), step: '0.05' }) as HTMLInputElement;
+    range.value = String(e.tBrake ?? e.tDetect ?? e.tCenter);
+    scrub.append(play, range); left.append(scrub);
+    right.append(el('h2', {}, '耳元の音の大きさ'), graph,
+      el('div', { class: 'legend' }, `<span><i style="background:var(--siren)"></i>サイレン（車内・耳元）</span><span><i style="background:var(--muted)"></i>同じ周波数帯の車内騒音</span><span>点線(灰): 聞こえ始めの目安</span>${compare ? '<span><i style="background:var(--accent2)"></i>別条件のサイレン</span>' : ''}`));
+    charts.append(left, right); card.append(charts); body.append(card);
+    const redraw = () => drawMap(map, course, log, e, Number(range.value));
+    range.oninput = redraw;
+    let playing = 0;
+    play.onclick = () => {
+      if (playing) { cancelAnimationFrame(playing); playing = 0; play.textContent = '▶ 再生'; return; }
+      if (Number(range.value) >= Number(range.max) - 0.1) range.value = range.min;
+      play.textContent = '❚❚ 停止'; let lt = performance.now();
+      const tick = (now: number) => {
+        const v = Number(range.value) + (now - lt) / 1000; lt = now;
+        range.value = String(v); redraw();
+        if (v >= Number(range.max)) { playing = 0; play.textContent = '▶ 再生'; return; }
+        playing = requestAnimationFrame(tick);
+      };
+      playing = requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(() => { redraw(); drawGraph(graph, log, e, compare); });
+    window.onresize = () => { redraw(); drawGraph(graph, log, e, compare); };
+  };
+  log.events.forEach((e, i) => {
+    const b = el('button', { type: 'button' }, `${i + 1}. ${DIRECTION_LABEL[e.dir]}`);
+    b.onclick = () => { current = i; renderEvent(); };
+    tabs.append(b);
+  });
+  if (log.events.length) renderEvent();
+
+  // 操作
+  const act = el('div', { class: 'actions' });
+  const again = el('button', { class: 'btn primary', type: 'button' }, '同じ道でもう一度走る');
+  again.onclick = () => { settings = { ...st }; saveSettings(); startDrive(null); };
+  const listen = el('button', { class: 'btn', type: 'button' }, '同じ走行を別の条件で聴く');
+  listen.onclick = () => compareDialog(log);
+  const newRoad = el('button', { class: 'btn', type: 'button' }, '新しい道で走る');
+  newRoad.onclick = () => { settings = { ...st, seed: randomSeed() }; saveSettings(); startDrive(null); };
+  const back = el('button', { class: 'btn', type: 'button' }, '設定に戻る');
+  back.onclick = () => showSettings();
+  const csv = el('button', { class: 'btn', type: 'button' }, 'CSVで保存');
+  csv.onclick = () => download(`sirensim-${st.seed}.csv`, toCsv(log), 'text/csv');
+  const json = el('button', { class: 'btn', type: 'button' }, 'JSONで保存');
+  json.onclick = () => download(`sirensim-${st.seed}.json`, JSON.stringify({ settings: log.settings, events: log.events, falseBrakes: log.falseBrakes }, null, 2), 'application/json');
+  act.append(again, listen, newRoad, back, csv, json);
+  page.append(act);
+  page.append(el('p', { class: 'note' },
+    '「聞こえ始め（推定）」は、サイレンが同じ周波数帯の車内騒音を上回り始めた時刻を物理計算から推定したもので、実際に気づいた時刻とは限りません。'
+    + 'ブレーキ操作の時刻もサイレンを認識した時刻と一致するとは限らず、救急車の進路によって必要な対応は変わるため、停止位置だけで安全かどうかは判断できません。'));
+  app.append(page);
+}
+
+function compareDialog(log: RunLog) {
+  const st: Settings = { ...log.settings };
+  const ov = el('div', { class: 'overlay' });
+  ov.style.position = 'fixed'; ov.style.zIndex = '40';
+  const card = el('div', { class: 'card' }); card.style.color = 'var(--text)'; card.style.textAlign = 'left'; card.style.maxWidth = '520px'; card.style.width = '100%';
+  card.append(el('h2', {}, '同じ走行を別の条件で聴く'));
+  card.append(el('p', { class: 'note' }, '車の動きとブレーキは今の走行のまま固定し、車内の条件だけを変えて再生します。'));
+  card.append(row('車種', select(A.CAR_MODELS.map((c) => [c.id, c.label] as [string, string]), () => st.carId, (v) => (st.carId = v))));
+  card.append(row('運転席の窓', seg([['closed', '全閉'], ['half', '半開'], ['open', '全開']], () => st.window, (v) => (st.window = v))));
+  card.append(row('音楽', seg([['off', 'OFF'], ['low', '小'], ['mid', '中'], ['high', '大']], () => st.music, (v) => (st.music = v))));
+  card.append(row('エアコン', seg([['off', 'OFF'], ['low', '弱'], ['mid', '中'], ['high', '強']], () => st.ac, (v) => (st.ac = v))));
+  const act = el('div', { class: 'actions' });
+  const go = el('button', { class: 'btn primary', type: 'button' }, '再生する');
+  go.onclick = () => { ov.remove(); startDrive(log, st); };
+  const cancel = el('button', { class: 'btn', type: 'button' }, 'やめる');
+  cancel.onclick = () => ov.remove();
+  act.append(go, cancel); card.append(act); ov.append(card); document.body.append(ov);
+  // seg() が保存するのは settings なので、ここでは保存しないよう戻す
+  saveSettings();
+}
+
+function download(name: string, text: string, type: string) {
+  const a = el('a', { href: URL.createObjectURL(new Blob([text], { type })), download: name });
+  document.body.append(a); a.click(); a.remove();
+}
+
+showSettings();
