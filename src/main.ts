@@ -30,7 +30,8 @@ function showError(err: unknown) {
 window.addEventListener('error', (e) => showError(e.error ?? e.message));
 window.addEventListener('unhandledrejection', (e) => showError(e.reason));
 let engine: AudioEngine | null = null;
-let volumeDb = Number(localStorage.getItem('sirensim.volume') ?? '18');
+// 0dB で「90dB SPL = 振幅1」。車内の普通の音はリミッターに当たらない。v2 から基準を変えたのでキーも変更
+let volumeDb = Number(localStorage.getItem('sirensim.volume.v2') ?? '0');
 let settings: Settings = loadSettings();
 let lastLog: RunLog | null = null;
 let lastCourse: Course | null = null;
@@ -138,11 +139,12 @@ function showSettings() {
   c2.append(row('救急車が来ない交差点も混ぜる', seg([[true, 'はい'], [false, 'いいえ']], () => settings.mixEmpty, (v) => (settings.mixEmpty = v))));
 
   const c3 = el('div', { class: 'card' }); c3.append(el('h2', {}, '音量と再現'));
-  const vol = slider(-6, 36, 1, () => volumeDb, (v) => { volumeDb = v; localStorage.setItem('sirensim.volume', String(v)); engine?.setVolumeDb(v); }, 'dB');
+  const vol = slider(-12, 24, 1, () => volumeDb, (v) => { volumeDb = v; localStorage.setItem('sirensim.volume.v2', String(v)); engine?.setVolumeDb(v); }, 'dB');
   c3.append(row('再生音量', vol));
   const test = el('button', { class: 'btn small', type: 'button' }, '音量テスト（4秒）');
   test.onclick = () => volumeTest();
   c3.append(row('', test));
+  c3.append(el('p', { class: 'note' }, '音の大きさの比はこのスライダーでは変わりません。聞き取りやすさは端末の音量で調整し、上げすぎて「圧縮」の表示が出たら下げてください。'));
   const seedIn = el('input', { type: 'number', value: String(settings.seed) }) as HTMLInputElement;
   seedIn.onchange = () => { settings.seed = Math.max(0, Math.floor(Number(seedIn.value) || 0)); saveSettings(); };
   const dice = el('button', { class: 'btn small', type: 'button' }, '別の道');
@@ -277,6 +279,7 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
   const spd = hud.querySelector('#spd')!, sub = hud.querySelector('#sub')!, bpct = brake.querySelector('#bpct')!;
   let last = performance.now();
   let paused = false;
+  let squash = 0; // リミッターが効いている時間 [s]
   const cleanup = () => {
     stopLoop(); window.removeEventListener('resize', onResize);
     window.removeEventListener('keydown', kd); window.removeEventListener('keyup', ku);
@@ -314,7 +317,9 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
     spd.textContent = String(Math.round(fr.v * 3.6));
     const decel = b * A.DRIVING.maxDecel.value;
     const dist = decel > 0.05 ? (fr.v * fr.v) / (2 * decel) : null;
-    sub.textContent = `減速度 ${decel.toFixed(2)} m/s²` + (dist !== null ? `・制動距離 ${dist.toFixed(1)} m` : '');
+    squash = eng.limiterReduction < -1 ? Math.min(squash + dt, 3) : Math.max(squash - dt * 0.5, 0);
+    sub.textContent = `減速度 ${decel.toFixed(2)} m/s²` + (dist !== null ? `・制動距離 ${dist.toFixed(1)} m` : '')
+      + (squash > 0.5 ? '・音量が大きすぎて圧縮中（再生音量を下げると正しい比になります）' : '');
     if (run.finished) {
       const log = run.log();
       cleanup();

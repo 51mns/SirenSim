@@ -1,10 +1,65 @@
 /**
  * 騒音の波形をあらかじめ生成する（純粋なJS、Web Audioに依存しない）。
- * 生成した波形の RMS を 1 に揃え、臨界帯域（約860Hz、1ERB）に入る割合を実測しておく。
+ * 生成した波形の RMS を 1 に揃え、A特性で聞いた大きさと、臨界帯域（865Hz中心、1ERB）に入る割合を
+ * FFT で実測しておく。車内騒音のレベル（NOISE の値）は dB(A) として扱い、この実測値で再生音量と
+ * マスキングの計算をそろえる。
  */
 import { makeRng } from './rng';
 
-export interface NoiseBuffer { data: Float32Array; bandFractionDb: number }
+export interface NoiseBuffer {
+  data: Float32Array;
+  /** A特性の音圧レベル − RMS（重みなし）[dB] */
+  aRelDb: number;
+  /** 臨界帯域（865Hz, 1ERB）のエネルギー − A特性レベル [dB]。dB(A) で与えた騒音から帯域レベルを出すのに使う */
+  bandFractionDb: number;
+}
+
+/** A特性の重み [dB]（IEC 61672） */
+export function aWeightDb(f: number) {
+  const f2 = f * f;
+  const r = (12194 ** 2 * f2 * f2) / ((f2 + 20.6 ** 2) * Math.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194 ** 2));
+  return 20 * Math.log10(r) + 2.0;
+}
+export const BAND_CENTER = 865;
+export const BAND_ERB = 24.7 * (4.37 * (BAND_CENTER / 1000) + 1);
+
+function fft(re: Float64Array, im: Float64Array) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const a = (-2 * Math.PI) / len, h = len >> 1;
+    for (let k = 0; k < h; k++) {
+      const wr = Math.cos(a * k), wi = Math.sin(a * k);
+      for (let i = k; i < n; i += len) {
+        const j = i + h;
+        const vr = re[j] * wr - im[j] * wi, vi = re[j] * wi + im[j] * wr;
+        re[j] = re[i] - vr; im[j] = im[i] - vi; re[i] += vr; im[i] += vi;
+      }
+    }
+  }
+}
+
+/** 波形を FFT して、RMS・A特性レベル・臨界帯域レベルを求める（すべて重みなし RMS=1 に対する dB） */
+export function analyze(d: Float32Array, sr: number, start = 0) {
+  let N = 1; while (N * 2 <= d.length - start && N < 1 << 17) N *= 2;
+  const re = new Float64Array(N), im = new Float64Array(N);
+  let ms = 0;
+  for (let i = 0; i < N; i++) { const v = d[start + i]; ms += v * v; re[i] = v * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N)); }
+  fft(re, im);
+  let tot = 0, ta = 0, band = 0;
+  for (let i = 1; i < N / 2; i++) {
+    const f = (i * sr) / N, p = re[i] * re[i] + im[i] * im[i];
+    tot += p; ta += p * 10 ** (aWeightDb(f) / 10);
+    if (Math.abs(f - BAND_CENTER) < BAND_ERB / 2) band += p;
+  }
+  const rmsDb = 10 * Math.log10(ms / N || 1e-30);
+  const aRelDb = 10 * Math.log10((ta || 1e-30) / (tot || 1e-30));
+  const bandRelDb = 10 * Math.log10((band || 1e-30) / (tot || 1e-30));
+  return { rmsDb, aRelDb, bandRelDb, bandFractionDb: bandRelDb - aRelDb };
+}
 
 /** 2次のバイクアッド（RBJ）。type: lp | hp | bp */
 function biquad(type: 'lp' | 'hp' | 'bp', f0: number, q: number, sr: number) {
@@ -25,14 +80,6 @@ function normalize(d: Float32Array) {
   let s = 0; for (const v of d) s += v * v;
   const rms = Math.sqrt(s / d.length) || 1;
   for (let i = 0; i < d.length; i++) d[i] /= rms;
-}
-
-function measureBand(d: Float32Array, sr: number) {
-  const f0 = 865, erb = 24.7 * (4.37 * (f0 / 1000) + 1);
-  const bp = biquad('bp', f0, f0 / erb, sr);
-  let s = 0, n = 0;
-  for (let i = 0; i < d.length; i++) { const y = bp(d[i]); if (i > sr * 0.1) { s += y * y; n++; } }
-  return 10 * Math.log10(s / n);
 }
 
 /** ループのつなぎ目を目立たなくするため、末尾を先頭にクロスフェードする */
@@ -80,5 +127,6 @@ export function makeNoise(kind: NoiseKind, sr: number, seconds = 4, seed = 7): N
   }
   const looped = loopify(d, sr);
   normalize(looped);
-  return { data: looped, bandFractionDb: measureBand(looped, sr) };
+  const an = analyze(looped, sr);
+  return { data: looped, aRelDb: an.aRelDb, bandFractionDb: an.bandFractionDb };
 }

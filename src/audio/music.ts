@@ -1,18 +1,20 @@
-/** 車内で流れる音楽の代わり（簡単なコード進行を合成）。レベルは概算（仮定）。 */
+/** 車内で流れる音楽の代わり（簡単なコード進行を合成）。音量は起動時に実測した A特性 RMS で合わせる。 */
 export class Music {
   private out: GainNode;
   private timer: number | null = null;
   private nextT = 0; private step = 0;
   private level = 0;
-  constructor(private ctx: AudioContext, dest: AudioNode) {
+  /** 出力の A特性 RMS（ゲイン1のとき）。起動時に実測して上書きする */
+  aRms = 0.3;
+  constructor(private ctx: BaseAudioContext, dest: AudioNode) {
     this.out = ctx.createGain(); this.out.gain.value = 0;
     const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 5000;
     this.out.connect(lp).connect(dest);
   }
   set(ampl: number) {
     this.level = ampl;
-    // 合成した音楽の RMS は約 0.35（概算）なので、その分持ち上げる
-    this.out.gain.setTargetAtTime(Number.isFinite(ampl) ? ampl / 0.35 : 0, this.ctx.currentTime, 0.1);
+    // ampl は目標の A特性 RMS。実測した aRms で割ってゲインにする
+    this.out.gain.setTargetAtTime(Number.isFinite(ampl) ? ampl / this.aRms : 0, this.ctx.currentTime, 0.1);
     if (ampl > 0 && this.timer === null) {
       this.nextT = this.ctx.currentTime + 0.05;
       this.timer = window.setInterval(() => this.schedule(), 200);
@@ -20,11 +22,19 @@ export class Music {
       window.clearInterval(this.timer); this.timer = null;
     }
   }
+  /** 測定用: 0 秒から until 秒まで、ゲイン1で予約する（OfflineAudioContext 用） */
+  renderUntil(until: number) {
+    this.out.gain.value = 1; this.nextT = 0.02; this.step = 0; this.level = 1;
+    this.fill(until);
+  }
   private schedule() {
     if (this.level === 0) return;
+    this.fill(this.ctx.currentTime + 0.6);
+  }
+  private fill(until: number) {
     const chords = [[60, 64, 67, 72], [55, 59, 62, 67], [57, 60, 64, 69], [53, 57, 60, 65]];
     const beat = 0.5;
-    while (this.nextT < this.ctx.currentTime + 0.6) {
+    while (this.nextT < until) {
       const t = this.nextT;
       const bar = Math.floor(this.step / 8) % 4;
       const ch = chords[bar];

@@ -1,11 +1,13 @@
 /**
- * Web Audio のグラフ。音圧 [dB SPL] を受け取り、REF_DB を振幅1として出力する。
+ * Web Audio のグラフ。音圧 [dB] を受け取り、REF_DB を振幅1として出力する（相対レベルはすべて計算値どおり）。
+ * サイレンは 960/770Hz の純音なので dB SPL ≒ dB(A)。車内騒音は dB(A) で与え、各音源の
+ * 「A特性で聞いた RMS」を起動時に実測して、その値で割って再生音量を決める。
  * サイレン: 960Hz / 770Hz の発振器 → ピー・ポーの切り替え → 方向ごとの音圧 → 遅延（距離に応じて変わる＝ドップラー）
  *          → 倍音のローパス → 立体音響（HRTF）→ 出力
  * 騒音: 生成済みの波形をループ再生し、速度などに合わせて音量を変える。
  */
 import { SIREN, SPEED_OF_SOUND } from '../sim/assumptions';
-import { makeNoise, type NoiseKind } from '../sim/spectra';
+import { makeNoise, analyze, aWeightDb, type NoiseKind } from '../sim/spectra';
 import type { BandFractions, NoiseLevels } from '../sim/noise';
 import { DEFAULT_FRACTIONS } from '../sim/noise';
 import type { PathResult } from '../sim/acoustics';
@@ -33,11 +35,20 @@ export class AudioEngine {
   private music: Music;
   fractions: BandFractions = { ...DEFAULT_FRACTIONS };
   private started = false;
+  private limiter: DynamicsCompressorNode;
+  /** 騒音ループの A特性 RMS（線形）。RMS=1 に正規化した波形を A特性で聞いたときの値 */
+  private noiseARms: Partial<Record<NoiseKind, number>> = {};
+  /** エンジン音: 点火周波数ごとの A特性 RMS と帯域割合（起動時に実測） */
+  private engCal: { f: number; aRms: number; band: number }[] = [];
+  /** 起動時に測った値（結果の確認用） */
+  calibration: Record<string, { aRelDb: number; bandFractionDb: number }> = {};
 
   constructor() {
     const ctx = new AudioContext({ latencyHint: 'interactive' });
     this.ctx = ctx;
+    // 安全のためのリミッター。既定の音量では普段の車内音で効かないようにしてある（効いたら画面に表示）
     const limiter = ctx.createDynamicsCompressor();
+    this.limiter = limiter;
     limiter.threshold.value = -2; limiter.knee.value = 0; limiter.ratio.value = 20;
     limiter.attack.value = 0.003; limiter.release.value = 0.1;
     this.master = ctx.createGain(); this.master.gain.value = 0;
@@ -45,15 +56,16 @@ export class AudioEngine {
 
     // サイレン
     const h = SIREN.harmonics.value;
-    const wave = ctx.createPeriodicWave(new Float32Array([0, ...h]), new Float32Array(h.length + 1));
-    const hNorm = Math.sqrt(h.reduce((s, x) => s + x * x, 0) / 2); // 波形のRMS
+    // disableNormalization: 自動の正規化をしない（しないと振幅が波形ごとに変わり、dB とずれる）
+    const wave = ctx.createPeriodicWave(new Float32Array([0, ...h]), new Float32Array(h.length + 1), { disableNormalization: true });
+    const hNorm = Math.sqrt(h.reduce((s, x) => s + x * x, 0) / 2); // 波形全体の RMS
     this.oscH = ctx.createOscillator(); this.oscH.frequency.value = SIREN.freqHigh.value; this.oscH.setPeriodicWave(wave);
     this.oscL = ctx.createOscillator(); this.oscL.frequency.value = SIREN.freqLow.value; this.oscL.setPeriodicWave(wave);
     this.sirenGateH = ctx.createGain(); this.sirenGateH.gain.value = 0;
     this.sirenGateL = ctx.createGain(); this.sirenGateL.gain.value = 0;
     this.sirenSpH = ctx.createGain(); this.sirenSpH.gain.value = 0;
     this.sirenSpL = ctx.createGain(); this.sirenSpL.gain.value = 0;
-    const norm = ctx.createGain(); norm.gain.value = 1 / hNorm; // 基本波のRMSが1になるよう（倍音分はローパスで削る前提）
+    const norm = ctx.createGain(); norm.gain.value = 1 / hNorm; // 波形全体の RMS を 1 にする（計算した dB がそのままの大きさになる）
     this.delay = ctx.createDelay(5);
     this.sirenLp = ctx.createBiquadFilter(); this.sirenLp.type = 'lowpass'; this.sirenLp.frequency.value = 4000;
     this.panner = new PannerNode(ctx, { panningModel: 'HRTF', distanceModel: 'linear', rolloffFactor: 0, refDistance: 1, maxDistance: 1e4 });
@@ -62,12 +74,9 @@ export class AudioEngine {
     norm.connect(this.delay).connect(this.sirenLp).connect(this.panner).connect(this.master);
 
     // エンジン（点火周波数ののこぎり波＋半分の周波数）
-    this.engOsc = ctx.createOscillator(); this.engOsc.type = 'sawtooth';
-    this.engOsc2 = ctx.createOscillator(); this.engOsc2.type = 'triangle';
-    const e2 = ctx.createGain(); e2.gain.value = 0.6;
-    this.engLp = ctx.createBiquadFilter(); this.engLp.type = 'lowpass'; this.engLp.frequency.value = 380; this.engLp.Q.value = 0.9;
+    const eng = engineChain(ctx);
+    this.engOsc = eng.o1; this.engOsc2 = eng.o2; this.engLp = eng.lp;
     this.engGain = ctx.createGain(); this.engGain.gain.value = 0;
-    this.engOsc.connect(this.engLp); this.engOsc2.connect(e2).connect(this.engLp);
     this.engLp.connect(this.engGain).connect(this.master);
     // モーター音
     this.motOsc = ctx.createOscillator(); this.motOsc.type = 'sine';
@@ -92,6 +101,8 @@ export class AudioEngine {
       const gain = this.ctx.createGain(); gain.gain.value = 0;
       src.connect(gain).connect(this.master); src.start();
       this.noise[k] = { src, gain };
+      this.noiseARms[k] = Math.pow(10, nb.aRelDb / 20);
+      this.calibration[k] = { aRelDb: nb.aRelDb, bandFractionDb: nb.bandFractionDb };
       if (k === 'road' && surface !== 'rough') this.fractions.road = nb.bandFractionDb;
       if (k === 'roadRough' && surface === 'rough') this.fractions.road = nb.bandFractionDb;
       if (k === 'wind') this.fractions.wind = nb.bandFractionDb;
@@ -99,7 +110,59 @@ export class AudioEngine {
       if (k === 'rain') this.fractions.rain = nb.bandFractionDb;
     }
     this.oscH.start(); this.oscL.start(); this.engOsc.start(); this.engOsc2.start(); this.motOsc.start();
+    await this.calibrate();
   }
+
+  /** エンジン音と音楽を OfflineAudioContext で鳴らして、A特性 RMS と帯域割合を測る */
+  private async calibrate() {
+    const sr = this.ctx.sampleRate;
+    try {
+      // エンジン: 点火周波数ごとに 0.4 秒ずつ
+      const fs = [15, 25, 40, 60, 85, 120, 170];
+      const seg = 0.4;
+      const off = new OfflineAudioContext(1, Math.ceil(sr * seg * fs.length), sr);
+      const ch = engineChain(off);
+      fs.forEach((f, i) => {
+        const t = i * seg;
+        ch.o1.frequency.setValueAtTime(f, t); ch.o2.frequency.setValueAtTime(f / 2, t);
+        ch.lp.frequency.setValueAtTime(Math.min(900, 200 + f * 2), t);
+      });
+      ch.lp.connect(off.destination); ch.o1.start(); ch.o2.start();
+      const buf = (await off.startRendering()).getChannelData(0);
+      this.engCal = fs.map((f, i) => {
+        const a = analyze(buf.subarray(Math.floor((i * seg + 0.05) * sr), Math.floor((i + 1) * seg * sr)), sr);
+        return { f, aRms: Math.pow(10, (a.rmsDb + a.aRelDb) / 20), band: a.bandFractionDb };
+      });
+      const cruise = this.engCal[3];
+      this.fractions.engine = cruise.band;
+      this.calibration.engine = { aRelDb: 20 * Math.log10(cruise.aRms), bandFractionDb: cruise.band };
+      // 音楽: 6 秒
+      const off2 = new OfflineAudioContext(1, Math.ceil(sr * 6), sr);
+      const m = new Music(off2, off2.destination);
+      m.renderUntil(6);
+      const mb = (await off2.startRendering()).getChannelData(0);
+      const ma = analyze(mb, sr, Math.floor(sr * 0.2));
+      this.music.aRms = Math.pow(10, (ma.rmsDb + ma.aRelDb) / 20);
+      this.fractions.music = ma.bandFractionDb;
+      this.calibration.music = { aRelDb: ma.rmsDb + ma.aRelDb, bandFractionDb: ma.bandFractionDb };
+    } catch (e) {
+      console.warn('calibration failed, using defaults', e);
+    }
+  }
+
+  private engineARms(f: number) {
+    const c = this.engCal;
+    if (c.length === 0) return 0.3;
+    if (f <= c[0].f) return c[0].aRms;
+    for (let i = 1; i < c.length; i++) if (f <= c[i].f) {
+      const u = (Math.log(f) - Math.log(c[i - 1].f)) / (Math.log(c[i].f) - Math.log(c[i - 1].f));
+      return Math.exp(Math.log(c[i - 1].aRms) * (1 - u) + Math.log(c[i].aRms) * u);
+    }
+    return c[c.length - 1].aRms;
+  }
+
+  /** リミッターが音を下げている量 [dB]（0 なら効いていない） */
+  get limiterReduction() { return this.limiter.reduction; }
 
   setVolumeDb(db: number) {
     setT(this.master.gain, Math.pow(10, db / 20), this.ctx.currentTime, 0.05);
@@ -108,20 +171,22 @@ export class AudioEngine {
   /** 騒音の更新 */
   updateNoise(n: NoiseLevels, surface: Surface, cylinders: number, musicOn: boolean) {
     const t = this.ctx.currentTime;
-    const set = (k: NoiseKind, db: number) => setT(this.noise[k]?.gain.gain, amp(db), t, TC);
+    // 騒音のレベルは dB(A)。波形の A特性 RMS で割って、A特性で聞いたときにそのレベルになるようにする
+    const set = (k: NoiseKind, db: number) => setT(this.noise[k]?.gain.gain, amp(db) / (this.noiseARms[k] ?? 1), t, TC);
     set('road', surface === 'rough' ? -200 : n.road);
     set('roadRough', surface === 'rough' ? n.road : -200);
     set('wind', n.wind); set('ac', n.ac); set('rain', n.rain);
-    // エンジン: のこぎり波をローパスした RMS ≈ 0.45（概算）
+    // エンジン: 起動時に測った A特性 RMS で割る
     if (cylinders > 0 && n.engineOn) {
       const f = (n.rpm / 60) * (cylinders / 2);
       setT(this.engOsc.frequency, f, t, 0.08);
       setT(this.engOsc2.frequency, f / 2, t, 0.08);
       setT(this.engLp.frequency, Math.min(900, 200 + f * 2), t, 0.1);
-      setT(this.engGain.gain, amp(n.engine) / 0.45, t, 0.15);
+      setT(this.engGain.gain, amp(n.engine) / this.engineARms(f), t, 0.15);
     } else setT(this.engGain.gain, 0, t, 0.2);
-    // モーター音（正弦波 RMS 0.707）
-    if (n.motor > -150) setT(this.motGain.gain, amp(n.motor) / 0.707, t, TC);
+    // モーター音（正弦波 RMS 0.707、A特性の重みは周波数から計算）
+    const mf = this.motOsc.frequency.value;
+    if (n.motor > -150) setT(this.motGain.gain, amp(n.motor) / (0.707 * Math.pow(10, aWeightDb(Math.max(mf, 50)) / 20)), t, TC);
     else setT(this.motGain.gain, 0, t, TC);
     this.music.set(musicOn ? amp(n.music) : 0);
   }
@@ -171,8 +236,8 @@ export class AudioEngine {
     setT(this.sirenSpL.gain, amp(path.inLow), t, TC);
     // 距離に応じて遅延を連続的に変える → ドップラー効果が自然に生じる
     this.delay.delayTime.linearRampToValueAtTime(fin(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), 0.1), t + Math.max(frameDt, 0.01));
-    // 回折・遮音が大きいほど倍音（高い成分）が削られる（仮定）
-    const fc = Math.max(1100, Math.min(9000, 9000 * Math.pow(10, -(path.occlusionDb * 0.9 + (path.tlDb - 20) * 0.6) / 40)));
+    // 回折・遮音が大きいほど倍音（高い成分）が削られる（仮定）。基本波（960/770Hz）は削らないよう下限 2200Hz
+    const fc = Math.max(2200, Math.min(9000, 9000 * Math.pow(10, -(path.occlusionDb * 0.9 + (path.tlDb - 20) * 0.6) / 40)));
     setT(this.sirenLp.frequency, fin(fc, 4000), t, TC);
     // 方向（聴取者の正面が -Z、右が +X）
     const az = path.azimuth;
@@ -190,4 +255,14 @@ export class AudioEngine {
     setT(this.engGain.gain, 0, t, 0.1); setT(this.motGain.gain, 0, t, 0.1);
     this.music.set(0);
   }
+}
+
+/** エンジン音の発振器とフィルター（実際の再生と測定で同じものを使う） */
+function engineChain(ctx: BaseAudioContext) {
+  const o1 = ctx.createOscillator(); o1.type = 'sawtooth';
+  const o2 = ctx.createOscillator(); o2.type = 'triangle';
+  const e2 = ctx.createGain(); e2.gain.value = 0.6;
+  const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 380; lp.Q.value = 0.9;
+  o1.connect(lp); o2.connect(e2).connect(lp);
+  return { o1, o2, lp };
 }

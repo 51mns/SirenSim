@@ -57,7 +57,9 @@ export function radiationGain(src: Pose, target: P2, targetZ: number, f: number)
   const k = (2 * Math.PI * f) / SPEED_OF_SOUND;
   const back = SIREN.directivityBackLoss.value;
   const zs = SIREN.speakerHeight.value;
-  let re = 0, im = 0;
+  const { center } = speakerPositions(src);
+  const rc = Math.hypot(target.x - center.x, target.y - center.y, targetZ - zs);
+  let re = 0, im = 0, pow = 0;
   for (const s of speakers) {
     const dx = target.x - s.x, dy = target.y - s.y, dz = targetZ - zs;
     const r = Math.hypot(dx, dy, dz);
@@ -65,10 +67,15 @@ export function radiationGain(src: Pose, target: P2, targetZ: number, f: number)
     const d = Math.pow(10, (-back * (1 - cos) / 2) / 20);
     re += (d * Math.cos(-k * r)) / r;
     im += (d * Math.sin(-k * r)) / r;
+    pow += (d * rc / r) ** 2;
   }
-  const { center } = speakerPositions(src);
-  const rc = Math.hypot(target.x - center.x, target.y - center.y, targetZ - zs);
-  return (Math.hypot(re, im) * rc) / speakers.length;
+  const n = speakers.length;
+  const coh2 = ((re * re + im * im) * rc * rc) / (n * n); // 完全に揃った干渉（正面で1）
+  const inc2 = pow / n;                                    // 位相が乱れた場合（正面で1）
+  // 実際の道路では地面・建物の反射や空気の揺らぎで打ち消しは完全にならない。
+  // その分を「位相がばらばらな成分」として混ぜ、谷の深さを interferenceFloorDb で止める。
+  const w = Math.pow(10, SIREN.interferenceFloorDb.value / 10);
+  return Math.sqrt((1 - w) * coh2 + w * inc2);
 }
 
 export function airAbsorption(f: number, r: number) {
@@ -157,7 +164,8 @@ export function computePath(src: Pose, lst: Pose, buildings: Building[], ca: Car
   const blockers = near.filter((b) => segmentThroughRect(S, Lp, b) > 0);
 
   const freeLevel = (f: number, toward: P2, towardZ: number, r: number) =>
-    Lref - 20 * LOG10(r / rRef) + dB(radiationGain(src, toward, towardZ, f)) - airAbsorption(f, r);
+    Lref - 20 * LOG10(r / rRef) + dB(radiationGain(src, toward, towardZ, f))
+    - (airAbsorption(f, r) - airAbsorption(f, rRef)); // 基準の 90dB は20m地点の実測値なので、空気吸収も20mとの差だけ引く
 
   let kind: PathKind = 'direct';
   let corner: P2 | null = null;

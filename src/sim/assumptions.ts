@@ -24,6 +24,7 @@ export const SIREN = {
   refLevel: R(90, '正面20mでの音圧 [dB SPL]'),
   refDistance: R(20, '基準距離 [m]'),
   /** 単一スピーカーの指向性: D(θ) = -k(1-cosθ)/2 [dB]。正面0dB、真横-k/2、真後ろ-k */
+  interferenceFloorDb: A(-15, '2つのスピーカーが打ち消し合う角度での下限（正面比 [dB]）。地面・建物の反射や空気の揺らぎで完全には消えないため'),
   directivityBackLoss: A(14, 'スピーカー単体の真後ろでの減衰 [dB]（ホーン型を想定）'),
   /** 倍音構成（波形）。干渉と遮音は基本波で計算し、倍音はローパスで扱う */
   harmonics: A([1, 0, 0.32, 0, 0.18, 0, 0.1], '奇数倍音を持つ矩形波寄りの波形'),
@@ -74,7 +75,7 @@ export const WINDOW = {
   minTl: A(4, '窓全開でも残る最小遮音 [dB]'),
 };
 
-/** 車内騒音（窓全閉、ドライバーの耳での音圧 [dB SPL]） */
+/** 車内騒音（窓全閉、ドライバーの耳での A特性音圧 [dB(A)]）。再生時もA特性で測った音量に合わせる */
 export const NOISE = {
   roadAt50: A(62, 'ロードノイズ @50km/h'),
   roadSpeedSlope: A(30, 'ロードノイズの速度依存 [dB/decade]'),
@@ -84,7 +85,7 @@ export const NOISE = {
   rainOnRoof: A(57, '雨が車体に当たる音'),
   ac: { off: 0, low: 47, mid: 53, high: 59 } as Record<string, number>,
   music: { off: 0, low: 58, mid: 66, high: 74 } as Record<string, number>,
-  /** 臨界帯域（約1ERB、770〜960Hz付近）に入るエネルギーの割合 [dB]。音源の生成時に計測した値で上書きされる */
+  /** A特性レベルに対し、臨界帯域（865Hz・約1ERB）に入るレベルの差 [dB]。ブラウザでは実際の音を測った値で上書きされる */
   bandFractionEngine: A(-13, 'エンジン音のうち臨界帯域に入る割合'),
   bandFractionMusic: A(-9, '音楽のうち臨界帯域に入る割合'),
   bandFractionMotor: A(-30, 'モーター音のうち臨界帯域に入る割合'),
@@ -92,7 +93,7 @@ export const NOISE = {
 
 /** 聴覚：純音が雑音中で検知できるしきい値（臨界帯域内の雑音レベルに対するSN比） */
 export const HEARING = {
-  detectSnr: A(-4, '臨界帯域ノイズに対する純音の検知しきい値 [dB]'),
+  detectSnr: A(-4, '臨界帯域ノイズに対する純音の検知しきい値 [dB]（1kHz付近のマスキング実験の目安 約-4dB と一致）'),
   clearSnr: A(6, 'はっきり気づけると見なすSN比 [dB]'),
 };
 

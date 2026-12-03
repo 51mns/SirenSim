@@ -13,9 +13,14 @@ export interface NoiseLevels {
 
 export interface BandFractions { road: number; wind: number; engine: number; motor: number; ac: number; music: number; rain: number }
 
+/**
+ * A特性レベルに対して、臨界帯域（865Hz・1ERB）に入るレベルの差 [dB]。
+ * road/wind/ac/rain は生成している雑音をFFTで測った値（再生開始時にも同じ計算で上書きする）。
+ * engine/music はブラウザ内で実際の音を描画して測った値で上書きされる。
+ */
 export const DEFAULT_FRACTIONS: BandFractions = {
-  road: -16, wind: -17, engine: NOISE.bandFractionEngine.value, motor: NOISE.bandFractionMotor.value,
-  ac: -14, music: NOISE.bandFractionMusic.value, rain: -18,
+  road: -15.6, wind: -13.7, engine: NOISE.bandFractionEngine.value, motor: NOISE.bandFractionMotor.value,
+  ac: -11, music: NOISE.bandFractionMusic.value, rain: -24.1,
 };
 
 const OFF = -200;
