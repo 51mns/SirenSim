@@ -122,6 +122,7 @@ export const NOISE = {
 export const HEARING = {
   detectSnr: A(-4, '臨界帯域ノイズに対する純音の検知しきい値 [dB]（1kHz付近のマスキング実験の目安 約-4dB と一致）'),
   clearSnr: A(6, 'はっきり気づけると見なすSN比 [dB]'),
+  evidenceSeconds: A(0.20, '検知候補に必要な連続時間 [s]（仮定。人間の認識を保証しない）'),
 };
 
 /** 走行 */

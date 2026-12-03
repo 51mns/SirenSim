@@ -33,6 +33,8 @@ export interface PathResult {
   reflections: Reflection[];
   /** 反射を除いた主経路（直接音・回折音＋地面反射）の遮音後の音圧 */
   mainInHigh: number; mainInLow: number;
+  /** 主経路にまとめて再生する弱い反射を含む音圧。最強反射は別経路。 */
+  renderMainInHigh: number; renderMainInLow: number;
 }
 
 export interface Reflection {
@@ -323,6 +325,8 @@ export function computePath(src: Pose, lst: Pose, buildings: Building[], ca: Car
     apparent: ap, corner, pathLength, directDistance: direct, occlusionDb: occl, tlDb: tlH, azimuth,
     reflections: refl.slice(0, 4).map((x) => ({ ...x, point: { x: +x.point.x.toFixed(2), y: +x.point.y.toFixed(2) } })),
     mainInHigh: mainInH, mainInLow: mainInL,
+    renderMainInHigh: dbSum(mainInH, ...refl.slice(1).map(x => x.inHigh)),
+    renderMainInLow: dbSum(mainInL, ...refl.slice(1).map(x => x.inLow)),
   };
 }
 
