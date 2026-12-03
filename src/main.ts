@@ -11,6 +11,23 @@ import { drawGraph, drawMap, eventSummary, explain } from './ui/results';
 import { toCsv } from './ui/export';
 
 const app = document.getElementById('app')!;
+
+/** 予期しないエラーを画面に出す（スマホでもコンソールを開かずに原因がわかるように） */
+function showError(err: unknown) {
+  const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  console.error(err);
+  if (document.getElementById('fatal')) return;
+  const ov = document.createElement('div');
+  ov.id = 'fatal'; ov.className = 'overlay'; ov.style.position = 'fixed'; ov.style.zIndex = '60';
+  ov.innerHTML = '<div>エラーが起きました。<br><small></small><br></div>';
+  ov.querySelector('small')!.textContent = msg;
+  const b = document.createElement('button'); b.className = 'btn'; b.textContent = '設定に戻る';
+  b.onclick = () => { ov.remove(); showSettings(); };
+  ov.firstElementChild!.append(b);
+  document.body.append(ov);
+}
+window.addEventListener('error', (e) => showError(e.error ?? e.message));
+window.addEventListener('unhandledrejection', (e) => showError(e.reason));
 let engine: AudioEngine | null = null;
 let volumeDb = Number(localStorage.getItem('sirensim.volume') ?? '18');
 let settings: Settings = loadSettings();
@@ -126,7 +143,7 @@ function showSettings() {
 
   const act = el('div', { class: 'actions' });
   const go = el('button', { class: 'btn primary', type: 'button' }, '走行開始');
-  go.onclick = () => startDrive(null);
+  go.onclick = () => { startDrive(null).catch(showError); };
   const copy = el('button', { class: 'btn', type: 'button' }, '設定をコピー');
   copy.onclick = async () => { try { await navigator.clipboard.writeText(settingsUrl()); toast('この設定のURLをコピーしました'); } catch { prompt('URL', settingsUrl()); } };
   act.append(go, copy);
@@ -242,6 +259,9 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
   quit.onclick = () => { cleanup(); showSettings(); };
 
   const loop = (now: number) => {
+    try { frame(now); } catch (err) { cleanup(); showError(err); }
+  };
+  const frame = (now: number) => {
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
     if (keyHeld) brakeIn = Math.min(1, brakeIn + dt * 1.6);
     const fr = run.step(dt, brakeIn);
