@@ -1,6 +1,7 @@
 import './style.css';
 import { AudioEngine } from './audio/engine';
 import { DriveScene } from './render/scene';
+import { TopDownScene } from './render/topdown';
 import { generateCourse, type Course } from './sim/course';
 import { Run, type RunLog } from './sim/run';
 import { randomSeed } from './sim/rng';
@@ -220,7 +221,13 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
   root.append(rotate);
   app.append(root);
 
-  const scene = new DriveScene(canvas, course);
+  let scene: DriveScene | TopDownScene;
+  try { scene = new DriveScene(canvas, course); }
+  catch (err) {
+    console.warn('WebGL が使えないため2D表示にします', err);
+    const c2 = el('canvas', { id: 'view' }); canvas.replaceWith(c2);
+    scene = new TopDownScene(c2, course);
+  }
   const onResize = () => scene.resize();
   window.addEventListener('resize', onResize);
 
