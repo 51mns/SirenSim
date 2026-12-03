@@ -12,7 +12,7 @@ export class Music {
   set(ampl: number) {
     this.level = ampl;
     // 合成した音楽の RMS は約 0.35（概算）なので、その分持ち上げる
-    this.out.gain.setTargetAtTime(ampl / 0.35, this.ctx.currentTime, 0.1);
+    this.out.gain.setTargetAtTime(Number.isFinite(ampl) ? ampl / 0.35 : 0, this.ctx.currentTime, 0.1);
     if (ampl > 0 && this.timer === null) {
       this.nextT = this.ctx.currentTime + 0.05;
       this.timer = window.setInterval(() => this.schedule(), 200);

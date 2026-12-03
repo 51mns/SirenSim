@@ -269,7 +269,7 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
     try { frame(now); } catch (err) { cleanup(); showError(err); }
   };
   const frame = (now: number) => {
-    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    const dt = Math.max(0.001, Math.min(0.05, (now - last) / 1000)); last = Math.max(last, now);
     if (keyHeld) brakeIn = Math.min(1, brakeIn + dt * 1.6);
     const fr = run.step(dt, brakeIn);
     // 音

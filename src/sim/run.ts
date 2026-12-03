@@ -72,7 +72,7 @@ export class Run {
     if (this.replay) {
       this.t += dt;
       const f = interpolateFrame(this.replay.frames, this.t);
-      this.y = f.y; this.accel = (f.v - this.v) / Math.max(dt, 1e-3); this.v = f.v; this.brake = f.brake;
+      this.y = f.y; this.accel = dt > 0 ? (f.v - this.v) / dt : 0; this.v = f.v; this.brake = f.brake;
       if (this.t >= this.replay.frames[this.replay.frames.length - 1].t) this.finished = true;
     } else {
       this.brake = Math.max(0, Math.min(1, brakeInput));
@@ -82,7 +82,7 @@ export class Run {
       else a = this.v < vSet ? Math.min(DRIVING.resumeAccel.value, (vSet - this.v) / dt) : 0;
       const v0 = this.v;
       this.v = Math.max(0, this.v + a * dt);
-      this.accel = (this.v - v0) / dt;
+      this.accel = dt > 0 ? (this.v - v0) / dt : 0;
       this.y += ((v0 + this.v) / 2) * dt;
       this.t += dt;
       // 救急車がいないのにブレーキ（誤反応）

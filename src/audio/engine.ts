@@ -15,6 +15,9 @@ import { Music } from './music';
 const REF_DB = 90; // この音圧を振幅1とする（あとで master で全体を持ち上げる）
 const amp = (db: number) => (isFinite(db) && db > -150 ? Math.pow(10, (db - REF_DB) / 20) : 0);
 const TC = 0.04; // パラメータ変化の時定数 [s]
+/** AudioParam に NaN や無限大を渡すと例外になるので、必ず有限の値にする */
+const fin = (x: number, fallback = 0) => (Number.isFinite(x) ? x : fallback);
+function setT(p: AudioParam | undefined, v: number, t: number, tc: number) { p?.setTargetAtTime(fin(v), t, tc); }
 
 export class AudioEngine {
   ctx: AudioContext;
@@ -99,32 +102,32 @@ export class AudioEngine {
   }
 
   setVolumeDb(db: number) {
-    this.master.gain.setTargetAtTime(Math.pow(10, db / 20), this.ctx.currentTime, 0.05);
+    setT(this.master.gain, Math.pow(10, db / 20), this.ctx.currentTime, 0.05);
   }
 
   /** 騒音の更新 */
   updateNoise(n: NoiseLevels, surface: Surface, cylinders: number, musicOn: boolean) {
     const t = this.ctx.currentTime;
-    const set = (k: NoiseKind, db: number) => this.noise[k]?.gain.gain.setTargetAtTime(amp(db), t, TC);
+    const set = (k: NoiseKind, db: number) => setT(this.noise[k]?.gain.gain, amp(db), t, TC);
     set('road', surface === 'rough' ? -200 : n.road);
     set('roadRough', surface === 'rough' ? n.road : -200);
     set('wind', n.wind); set('ac', n.ac); set('rain', n.rain);
     // エンジン: のこぎり波をローパスした RMS ≈ 0.45（概算）
     if (cylinders > 0 && n.engineOn) {
       const f = (n.rpm / 60) * (cylinders / 2);
-      this.engOsc.frequency.setTargetAtTime(f, t, 0.08);
-      this.engOsc2.frequency.setTargetAtTime(f / 2, t, 0.08);
-      this.engLp.frequency.setTargetAtTime(Math.min(900, 200 + f * 2), t, 0.1);
-      this.engGain.gain.setTargetAtTime(amp(n.engine) / 0.45, t, 0.15);
-    } else this.engGain.gain.setTargetAtTime(0, t, 0.2);
+      setT(this.engOsc.frequency, f, t, 0.08);
+      setT(this.engOsc2.frequency, f / 2, t, 0.08);
+      setT(this.engLp.frequency, Math.min(900, 200 + f * 2), t, 0.1);
+      setT(this.engGain.gain, amp(n.engine) / 0.45, t, 0.15);
+    } else setT(this.engGain.gain, 0, t, 0.2);
     // モーター音（正弦波 RMS 0.707）
-    if (n.motor > -150) this.motGain.gain.setTargetAtTime(amp(n.motor) / 0.707, t, TC);
-    else this.motGain.gain.setTargetAtTime(0, t, TC);
+    if (n.motor > -150) setT(this.motGain.gain, amp(n.motor) / 0.707, t, TC);
+    else setT(this.motGain.gain, 0, t, TC);
     this.music.set(musicOn ? amp(n.music) : 0);
   }
 
   setMotorSpeed(vKmh: number) {
-    this.motOsc.frequency.setTargetAtTime(200 + vKmh * 30, this.ctx.currentTime, 0.1);
+    setT(this.motOsc.frequency, 200 + vKmh * 30, this.ctx.currentTime, 0.1);
   }
 
   /** サイレンの開始。ピー・ポーの切り替えを先まで予約していく */
@@ -133,7 +136,7 @@ export class AudioEngine {
     this.sirenOn = true;
     const t = this.ctx.currentTime;
     this.delay.delayTime.cancelScheduledValues(t);
-    this.delay.delayTime.setValueAtTime(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), t);
+    this.delay.delayTime.setValueAtTime(fin(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), 0.1), t);
     this.gateScheduledUntil = t + 0.02; this.gateHigh = true;
     this.scheduleGates();
   }
@@ -142,8 +145,8 @@ export class AudioEngine {
     if (!this.sirenOn) return;
     this.sirenOn = false;
     const t = this.ctx.currentTime;
-    for (const g of [this.sirenGateH, this.sirenGateL]) { g.gain.cancelScheduledValues(t); g.gain.setTargetAtTime(0, t, 0.05); }
-    this.sirenSpH.gain.setTargetAtTime(0, t, 0.05); this.sirenSpL.gain.setTargetAtTime(0, t, 0.05);
+    for (const g of [this.sirenGateH, this.sirenGateL]) { g.gain.cancelScheduledValues(t); setT(g.gain, 0, t, 0.05); }
+    setT(this.sirenSpH.gain, 0, t, 0.05); setT(this.sirenSpL.gain, 0, t, 0.05);
   }
 
   private scheduleGates() {
@@ -164,18 +167,18 @@ export class AudioEngine {
     if (!this.sirenOn) this.sirenStart(path);
     this.scheduleGates();
     const t = this.ctx.currentTime;
-    this.sirenSpH.gain.setTargetAtTime(amp(path.inHigh), t, TC);
-    this.sirenSpL.gain.setTargetAtTime(amp(path.inLow), t, TC);
+    setT(this.sirenSpH.gain, amp(path.inHigh), t, TC);
+    setT(this.sirenSpL.gain, amp(path.inLow), t, TC);
     // 距離に応じて遅延を連続的に変える → ドップラー効果が自然に生じる
-    this.delay.delayTime.linearRampToValueAtTime(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), t + Math.max(frameDt, 0.01));
+    this.delay.delayTime.linearRampToValueAtTime(fin(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), 0.1), t + Math.max(frameDt, 0.01));
     // 回折・遮音が大きいほど倍音（高い成分）が削られる（仮定）
     const fc = Math.max(1100, Math.min(9000, 9000 * Math.pow(10, -(path.occlusionDb * 0.9 + (path.tlDb - 20) * 0.6) / 40)));
-    this.sirenLp.frequency.setTargetAtTime(fc, t, TC);
+    setT(this.sirenLp.frequency, fin(fc, 4000), t, TC);
     // 方向（聴取者の正面が -Z、右が +X）
     const az = path.azimuth;
-    this.panner.positionX.setTargetAtTime(Math.sin(az), t, TC);
-    this.panner.positionY.setTargetAtTime(0, t, TC);
-    this.panner.positionZ.setTargetAtTime(-Math.cos(az), t, TC);
+    setT(this.panner.positionX, Math.sin(az), t, TC);
+    setT(this.panner.positionY, 0, t, TC);
+    setT(this.panner.positionZ, -Math.cos(az), t, TC);
   }
 
   async suspend() { this.sirenStop(); this.music.set(0); await this.ctx.suspend(); }
@@ -183,8 +186,8 @@ export class AudioEngine {
   silence() {
     const t = this.ctx.currentTime;
     this.sirenStop();
-    for (const n of Object.values(this.noise)) n?.gain.gain.setTargetAtTime(0, t, 0.1);
-    this.engGain.gain.setTargetAtTime(0, t, 0.1); this.motGain.gain.setTargetAtTime(0, t, 0.1);
+    for (const n of Object.values(this.noise)) setT(n?.gain.gain, 0, t, 0.1);
+    setT(this.engGain.gain, 0, t, 0.1); setT(this.motGain.gain, 0, t, 0.1);
     this.music.set(0);
   }
 }
