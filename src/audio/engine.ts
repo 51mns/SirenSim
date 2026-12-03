@@ -41,6 +41,8 @@ export class AudioEngine {
   private noiseFractions: Partial<Record<NoiseKind, number>> = {};
   private started = false;
   private limiter: DynamicsCompressorNode;
+  private sirenBus: GainNode; private noiseBus: GainNode;
+  private monitors: { name: string; node: AnalyserNode; buffer: Float32Array<ArrayBuffer> }[] = [];
   /** 騒音ループの A特性 RMS（線形）。RMS=1 に正規化した波形を A特性で聞いたときの値 */
   private noiseARms: Partial<Record<NoiseKind, number>> = {};
   /** エンジン音: 点火周波数ごとの A特性 RMS と帯域割合（起動時に実測） */
@@ -58,6 +60,17 @@ export class AudioEngine {
     limiter.attack.value = 0.003; limiter.release.value = 0.1;
     this.master = ctx.createGain(); this.master.gain.value = 0;
     this.master.connect(limiter).connect(ctx.destination);
+    this.sirenBus = new GainNode(ctx, { channelCount: 2, channelCountMode: 'explicit' });
+    this.noiseBus = new GainNode(ctx, { channelCount: 2, channelCountMode: 'explicit' });
+    this.sirenBus.connect(this.master); this.noiseBus.connect(this.master);
+    for (const [name, bus] of [['siren', this.sirenBus], ['noise', this.noiseBus]] as const) {
+      const split = ctx.createChannelSplitter(2); bus.connect(split);
+      for (let i = 0; i < 2; i++) {
+        const node = ctx.createAnalyser(); node.fftSize = 2048;
+        split.connect(node, i);
+        this.monitors.push({ name: name + (i ? 'Right' : 'Left'), node, buffer: new Float32Array(node.fftSize) });
+      }
+    }
 
     // サイレン
     const h = SIREN.harmonics.value;
@@ -76,7 +89,7 @@ export class AudioEngine {
     this.panner = new PannerNode(ctx, { panningModel: 'HRTF', distanceModel: 'linear', rolloffFactor: 0, refDistance: 1, maxDistance: 1e4 });
     this.oscH.connect(this.sirenGateH).connect(this.delay).connect(this.sirenSpH).connect(norm);
     this.oscL.connect(this.sirenGateL).connect(this.delayL).connect(this.sirenSpL).connect(norm);
-    norm.connect(this.sirenLp).connect(this.panner).connect(this.master);
+    norm.connect(this.sirenLp).connect(this.panner).connect(this.sirenBus);
     // 反射音のチェーン（同じ発振器・同じピーポーの切り替えを共有し、経路長と方向だけが違う）
     this.echoSpH = ctx.createGain(); this.echoSpH.gain.value = 0;
     this.echoSpL = ctx.createGain(); this.echoSpL.gain.value = 0;
@@ -86,19 +99,19 @@ export class AudioEngine {
     this.echoPanner = new PannerNode(ctx, { panningModel: 'HRTF', distanceModel: 'linear', rolloffFactor: 0, refDistance: 1, maxDistance: 1e4 });
     this.sirenGateH.connect(this.echoDelay).connect(this.echoSpH).connect(normE);
     this.sirenGateL.connect(this.echoDelayL).connect(this.echoSpL).connect(normE);
-    normE.connect(this.echoLp).connect(this.echoPanner).connect(this.master);
+    normE.connect(this.echoLp).connect(this.echoPanner).connect(this.sirenBus);
 
     // エンジン（点火周波数ののこぎり波＋半分の周波数）
     const eng = engineChain(ctx);
     this.engOsc = eng.o1; this.engOsc2 = eng.o2; this.engLp = eng.lp;
     this.engGain = ctx.createGain(); this.engGain.gain.value = 0;
-    this.engLp.connect(this.engGain).connect(this.master);
+    this.engLp.connect(this.engGain).connect(this.noiseBus);
     // モーター音
     this.motOsc = ctx.createOscillator(); this.motOsc.type = 'sine';
     this.motGain = ctx.createGain(); this.motGain.gain.value = 0;
-    this.motOsc.connect(this.motGain).connect(this.master);
+    this.motOsc.connect(this.motGain).connect(this.noiseBus);
 
-    this.music = new Music(ctx, this.master);
+    this.music = new Music(ctx, this.noiseBus);
   }
 
   /** 騒音の波形を作ってループ再生を始める（ユーザー操作の後に呼ぶ） */
@@ -114,7 +127,7 @@ export class AudioEngine {
       buf.copyToChannel(nb.data as Float32Array<ArrayBuffer>, 0);
       const src = this.ctx.createBufferSource(); src.buffer = buf; src.loop = true;
       const gain = this.ctx.createGain(); gain.gain.value = 0;
-      src.connect(gain).connect(this.master); src.start();
+      src.connect(gain).connect(this.noiseBus); src.start();
       this.noise[k] = { src, gain };
       this.noiseARms[k] = Math.pow(10, nb.aRelDb / 20);
       this.noiseProfiles[k] = nb.bands;
@@ -190,6 +203,19 @@ export class AudioEngine {
 
   /** リミッターが音を下げている量 [dB]（0 なら効いていない） */
   get limiterReduction() { return this.limiter.reduction; }
+
+  /** Digital RMS at the output of the spatial renderer, before master gain/compression.
+   * These are dBFS-like relative levels, NOT calibrated ear SPL. */
+  measurePlayback() {
+    const levels: Record<string, number> = {};
+    for (const m of this.monitors) {
+      m.node.getFloatTimeDomainData(m.buffer);
+      let power = 0;
+      for (const v of m.buffer) power += v*v;
+      levels[m.name] = 10*Math.log10(Math.max(1e-30, power/m.buffer.length));
+    }
+    return { audioTime: this.ctx.currentTime, sampleRate: this.ctx.sampleRate, limiterReduction: this.limiterReduction, ...levels };
+  }
 
   setVolumeDb(db: number) {
     setT(this.master.gain, Math.pow(10, db / 20), this.ctx.currentTime, 0.05);

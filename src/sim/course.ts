@@ -13,6 +13,7 @@ export interface Building {
 export interface AmbulanceEvent {
   dir: Direction;
   speed: number;        // m/s（巡航）
+  behindOffset?: number; // keep rear approach behind the nominal listener at spawn
   tCenter: number;      // 交差点中心（対向・後方は自車の予定位置）を通る時刻 [s]
   tStart: number;       // サイレンが鳴り始める時刻
   tEnd: number;         // 消える時刻
@@ -94,6 +95,7 @@ export function generateCourse(st: Settings): Course {
     const tStart = Math.max(1.5, tCenter - lead);
     if (!want || tStart < lastEnd + 2) continue;
     const ev = makeEvent(dir, st.ambulanceSpeedKmh / 3.6, tCenter, tStart);
+    placeBehind(ev, inter.y, vOwn);
     useDir();
     inter.event = ev;
     lastEnd = ev.tEnd;
@@ -106,10 +108,18 @@ export function generateCourse(st: Settings): Course {
     const tReach = (inter.y - inter.halfWidth - 3) / vOwn;
     const tCenter = dir === 'left' || dir === 'right' ? tReach + 1 : inter.y / vOwn;
     inter.event = makeEvent(dir, st.ambulanceSpeedKmh / 3.6, tCenter, Math.max(1.5, tCenter - AMBULANCE.spawnLead.value));
+    placeBehind(inter.event, inter.y, vOwn);
   }
   return course;
 }
 
+function placeBehind(ev: AmbulanceEvent, interY: number, ownSpeed: number) {
+  if (ev.dir === 'behind') ev.behindOffset = Math.min(0, ownSpeed * ev.tStart - 20 - interY - eventS(ev, ev.tStart));
+}
+/** Shift an unstarted event without changing its physical trajectory or seeded timing offset. */
+export function shiftEvent(ev: AmbulanceEvent, dt: number) {
+  ev.tStart += dt; ev.tCenter += dt; ev.tEnd += dt; ev.table.t0 += dt;
+}
 function makeEvent(dir: Direction, speed: number, tCenter: number, tStart: number): AmbulanceEvent {
   const crossing = dir === 'left' || dir === 'right';
   const slow = crossing ? AMBULANCE.slowInIntersection.value : 1;
@@ -149,7 +159,7 @@ export function ambulancePose(inter: Intersection, ev: AmbulanceEvent, t: number
       return { x: roadOncomingX(course, y), y, hx: 0, hy: -1 };
     }
     case 'behind': {
-      const y = inter.y + s;
+      const y = inter.y + s + (ev.behindOffset ?? 0);
       return { x: roadOncomingX(course, y), y, hx: 0, hy: 1 };
     }
   }
