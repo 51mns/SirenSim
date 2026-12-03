@@ -102,7 +102,7 @@ function showSettings() {
   const page = el('div', { class: 'page start' });
   page.append(el('h1', {}, '救急車サイレン聴取シミュレーター'));
   page.append(el('p', { class: 'lead' },
-    'まっすぐ走る車の中で、救急車のサイレンに気づいたら右のスライダーを下に引いてブレーキ。<b>ヘッドホンかイヤホンで聴いてください。</b>'));
+    'まっすぐ走る車の中で、救急車のサイレンに気づいたら右のスライダーを上に引き上げてブレーキ。<b>ヘッドホンかイヤホンで聴いてください。</b>'));
 
   // 最初に選ぶのは車種と窓だけ
   const main = el('div', { class: 'card quick' });
@@ -260,18 +260,18 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
   const onResize = () => scene.resize();
   window.addEventListener('resize', onResize);
 
-  // ブレーキ入力（縦スライド。下に引くほど強い。指を離すと解除）
+  // ブレーキ入力（縦スライド。下が0%、上に上げるほど強い。指を離すと解除）
   const track = brake.querySelector('.track') as HTMLElement;
   const fill = brake.querySelector('.fill') as HTMLElement;
   const knob = brake.querySelector('.knob') as HTMLElement;
   let brakeIn = 0, pointer: number | null = null, keyHeld = false;
-  const fromY = (cy: number) => { const r = track.getBoundingClientRect(); return Math.max(0, Math.min(1, (cy - r.top) / r.height)); };
+  const fromY = (cy: number) => { const r = track.getBoundingClientRect(); return Math.max(0, Math.min(1, (r.bottom - cy) / r.height)); };
   track.addEventListener('pointerdown', (ev) => { if (replayOf) return; pointer = ev.pointerId; track.setPointerCapture(ev.pointerId); brakeIn = fromY(ev.clientY); ev.preventDefault(); });
   track.addEventListener('pointermove', (ev) => { if (ev.pointerId === pointer) brakeIn = fromY(ev.clientY); });
   const release = (ev: PointerEvent) => { if (ev.pointerId === pointer) { pointer = null; brakeIn = 0; } };
   track.addEventListener('pointerup', release); track.addEventListener('pointercancel', release);
-  const kd = (ev: KeyboardEvent) => { if (ev.code === 'Space' || ev.code === 'ArrowDown') { keyHeld = true; ev.preventDefault(); } };
-  const ku = (ev: KeyboardEvent) => { if (ev.code === 'Space' || ev.code === 'ArrowDown') { keyHeld = false; if (pointer === null) brakeIn = 0; } };
+  const kd = (ev: KeyboardEvent) => { if (ev.code === 'Space' || ev.code === 'ArrowDown' || ev.code === 'ArrowUp') { keyHeld = true; ev.preventDefault(); } };
+  const ku = (ev: KeyboardEvent) => { if (ev.code === 'Space' || ev.code === 'ArrowDown' || ev.code === 'ArrowUp') { keyHeld = false; if (pointer === null) brakeIn = 0; } };
   window.addEventListener('keydown', kd); window.addEventListener('keyup', ku);
 
   const spd = hud.querySelector('#spd')!, sub = hud.querySelector('#sub')!, bpct = brake.querySelector('#bpct')!;
@@ -309,7 +309,7 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
     // 画面
     scene.render(run.ownX, fr.y, fr.amb, fr.t);
     const b = replayOf ? fr.brake : brakeIn;
-    fill.style.height = `${b * 100}%`; knob.style.top = `${b * 100}%`;
+    fill.style.height = `${b * 100}%`; knob.style.top = `${(1 - b) * 100}%`;
     bpct.textContent = `${Math.round(b * 100)}%`;
     spd.textContent = String(Math.round(fr.v * 3.6));
     const decel = b * A.DRIVING.maxDecel.value;
