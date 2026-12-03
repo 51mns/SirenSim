@@ -24,14 +24,29 @@ export const SIREN = {
   refLevel: R(90, '正面20mでの音圧 [dB SPL]'),
   refDistance: R(20, '基準距離 [m]'),
   /** 単一スピーカーの指向性: D(θ) = -k(1-cosθ)/2 [dB]。正面0dB、真横-k/2、真後ろ-k */
-  interferenceFloorDb: A(-15, '2つのスピーカーが打ち消し合う角度での下限（正面比 [dB]）。地面・建物の反射や空気の揺らぎで完全には消えないため'),
-  directivityBackLoss: A(14, 'スピーカー単体の真後ろでの減衰 [dB]（ホーン型を想定）'),
+  interferenceFloorDb: A(-20, '2つのスピーカーが打ち消し合う角度での下限（正面比 [dB]）。車体による散乱や空気の揺らぎの分。地面と建物の壁の反射は別に計算する'),
+  refMicHeight: R(1.5, '基準（前方20mで90dB）を測るマイクの高さ [m]（東京消防庁の測定と同じ）'),
+  directivityBackLoss: R(22, 'スピーカー単体の真後ろでの減衰 [dB]。真横で-11dB（Maddern・Privopoulos・Howard 2011, 無響室での救急車スピーカーの測定）'),
   /** 倍音構成（波形）。干渉と遮音は基本波で計算し、倍音はローパスで扱う */
   harmonics: A([1, 0, 0.32, 0, 0.18, 0, 0.1], '奇数倍音を持つ矩形波寄りの波形'),
 };
 
 /** 空気吸収: α(f) = a1k * (f/1000)^1.5 [dB/m] */
 export const AIR_ABSORPTION_1K = A(0.005, '1kHzの空気吸収 [dB/m]（20℃・湿度70%前後の概略）');
+
+/** 地面（アスファルト）。Delany–Bazley モデルの流れ抵抗。1kHz で規準化アドミタンス |β|≈0.007 になり、
+ *  米国標準局の舗装面の実測（NBSIR 78-1541: 封かんアスファルトで β≈0.007）と一致する */
+export const GROUND = {
+  flowResistivity: R(20000, 'アスファルトの流れ抵抗 [kPa·s/m²]（実測 β≈0.007 と一致する値）'),
+};
+
+/** 建物の外壁での鏡面反射。反射した音のエネルギー = (1-吸音率)(1-散乱係数) */
+export const FACADE = {
+  officeAbsorption: R(0.03, 'ビルの外壁（コンクリート・ガラス）の吸音率 @1kHz（建材の吸音率表: コンクリート0.02〜0.03、窓ガラス0.03）'),
+  houseAbsorption: R(0.05, '住宅の外壁（モルタル・サイディング・窓）の吸音率 @1kHz（表: 左官0.03、木板0.09 の間）'),
+  officeScattering: A(0.3, 'ビルの外壁で鏡面方向から外れて散らばる割合（窓枠・柱の凹凸）'),
+  houseScattering: A(0.5, '住宅の外壁で散らばる割合。凹凸10〜20cmの外壁では250〜500Hz以上で散乱が主になる（Heutschi 2010）'),
+};
 
 /** 回折（Maekawaの近似） */
 export const DIFFRACTION = {
@@ -57,20 +72,32 @@ export interface CarModel {
   motorLevel: number;      // モーター音 [dB SPL @ 50km/h]、0ならなし
 }
 export const CAR_MODELS: CarModel[] = [
-  { id: 'kei', label: '軽自動車', tl1k: 24, roadOffset: 2, windOffset: 2, engineLevel: 60, cylinders: 3, hybrid: false, motorLevel: 0 },
-  { id: 'sedan', label: '一般乗用車', tl1k: 28, roadOffset: 0, windOffset: 0, engineLevel: 55, cylinders: 4, hybrid: false, motorLevel: 0 },
-  { id: 'luxury', label: '高級セダン', tl1k: 34, roadOffset: -4, windOffset: -4, engineLevel: 49, cylinders: 6, hybrid: false, motorLevel: 0 },
-  { id: 'sports', label: 'スポーツカー', tl1k: 27, roadOffset: 2, windOffset: 1, engineLevel: 64, cylinders: 6, hybrid: false, motorLevel: 0 },
-  { id: 'hybrid', label: 'ハイブリッド車', tl1k: 29, roadOffset: 0, windOffset: 0, engineLevel: 54, cylinders: 4, hybrid: true, motorLevel: 44 },
-  { id: 'ev', label: 'EV', tl1k: 30, roadOffset: 0, windOffset: -1, engineLevel: 0, cylinders: 0, hybrid: false, motorLevel: 46 },
+  { id: 'kei', label: '軽自動車', tl1k: 29, roadOffset: 2, windOffset: 2, engineLevel: 60, cylinders: 3, hybrid: false, motorLevel: 0 },
+  { id: 'sedan', label: '一般乗用車', tl1k: 30, roadOffset: 0, windOffset: 0, engineLevel: 55, cylinders: 4, hybrid: false, motorLevel: 0 },
+  { id: 'luxury', label: '高級セダン', tl1k: 32, roadOffset: -4, windOffset: -4, engineLevel: 49, cylinders: 6, hybrid: false, motorLevel: 0 },
+  { id: 'sports', label: 'スポーツカー', tl1k: 29, roadOffset: 2, windOffset: 1, engineLevel: 64, cylinders: 6, hybrid: false, motorLevel: 0 },
+  { id: 'hybrid', label: 'ハイブリッド車', tl1k: 30, roadOffset: 0, windOffset: 0, engineLevel: 54, cylinders: 4, hybrid: true, motorLevel: 44 },
+  { id: 'ev', label: 'EV', tl1k: 31, roadOffset: 0, windOffset: -1, engineLevel: 0, cylinders: 0, hybrid: false, motorLevel: 46 },
 ];
 export const CAR_MODEL_SOURCE: Source = 'assumed';
+/**
+ * 車体の遮音の根拠:
+ * - 米国運輸省 Volpe センター（Rapoza・Raslear・Rickley 1999, DOT/FRA/ORD-99/10）: 小型〜大型・ミニバン7台の
+ *   車外→車内の挿入損失は 25〜35 dB(A)、車種による差は小さい。窓を開けると 5〜15 dB 下がる。
+ * - Howard ら 2011（Acoustics Australia 39(2)）: 窓を閉めた乗用車で 1kHz 以上は 30dB 超、周波数とともに約20dB/decade で増える。
+ * これに合わせ、一般乗用車を 1kHz で 30dB、周波数特性を +6dB/oct（= 20dB/decade）とした。
+ * 車種ごとの差（±1〜2dB）は文献に数値がないため仮定（高級車・EVは遮音ガラスなどで少し高め、軽・スポーツは少し低め）。
+ */
+export const CAR_TL_REFERENCE = R('25〜35 dB(A)', '米国運輸省 Volpe（1999）7車種の実測。窓開けで5〜15dB低下');
 
 /** 窓（運転席側＝右側の窓） */
 export const WINDOW = {
   closed: { tlDelta: 0, windAdd: 0, roadAdd: 0 },
-  half: { tlDelta: -14, windAdd: 10, roadAdd: 3 },
-  open: { tlDelta: -21, windAdd: 15, roadAdd: 5 },
+  half: { tlDelta: -7, windAdd: 10, roadAdd: 4 },
+  open: { tlDelta: -13, windAdd: 16, roadAdd: 7 },
+  /** 窓を開けたときの遮音の低下（Volpe 1999: 5〜15dB）。半開・全開の割り振りは仮定 */
+  openNoiseRef: R('+8 dB(A)', '窓を開けると車内騒音が上がる量。市街地走行で窓閉58→窓開66 dB(A)（Howard ら 2011）。風切り・ロードノイズの増分をこれに合わせた'),
+  openRef: R('-7 / -13 dB', '窓を開けると遮音が5〜15dB下がる（Volpe 1999）。半開-7、全開-13とした'),
   farSidePenalty: A(5, '窓を開けたとき、音源が左側（窓の反対側）にあるときの追加減衰 [dB]'),
   minTl: A(4, '窓全開でも残る最小遮音 [dB]'),
 };

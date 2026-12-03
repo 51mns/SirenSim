@@ -200,9 +200,14 @@ function assumptionsBlock() {
   for (const [group, obj] of Object.entries({ サイレン: A.SIREN, 回折: A.DIFFRACTION, 聴取者: A.LISTENER, 車内騒音: A.NOISE, 聴覚: A.HEARING, 走行: A.DRIVING, 救急車: A.AMBULANCE }))
     for (const [k, v] of Object.entries(obj)) if (v && typeof v === 'object' && 'source' in v) add(`${group}: ${k}`, v as A.Param<unknown>);
   add('空気吸収', A.AIR_ABSORPTION_1K);
+  add('窓: 開けたときの遮音の低下', A.WINDOW.openRef);
+  add('窓: 開けたときの騒音の増加', A.WINDOW.openNoiseRef);
   add('窓: 反対側の追加減衰', A.WINDOW.farSidePenalty);
+  add('地面: アスファルトの流れ抵抗', A.GROUND.flowResistivity);
+  for (const [k, v] of Object.entries(A.FACADE)) add(`外壁: ${k}`, v);
+  add('車体の遮音（文献値）', A.CAR_TL_REFERENCE);
   const tr = el('tr'); tr.append(el('td', {}, '車種ごとの遮音・騒音'), el('td', {}, A.CAR_MODELS.map((c) => `${c.label} ${c.tl1k}dB`).join(' / ')),
-    el('td', {}, '<span class="tag assumed">仮定</span> 実車の周波数別遮音データに置き換える予定')); t.append(tr);
+    el('td', {}, '<span class="tag reference">参考</span> 一般乗用車の30dB@1kHzと周波数特性は文献値。<span class="tag assumed">仮定</span> 車種ごとの±1〜2dBの差')); t.append(tr);
   d.append(t); return d;
 }
 
@@ -364,7 +369,7 @@ function showResults(log: RunLog, course: Course, compare: RunLog | null) {
     const left = el('div'); const right = el('div');
     const map = el('canvas', { class: 'chart' }); const graph = el('canvas', { class: 'chart' });
     left.append(el('h2', {}, '俯瞰マップ（音の通り道）'), map,
-      el('div', { class: 'legend' }, '<span><i style="background:var(--path-direct)"></i>直接音</span><span><i style="background:var(--path-diffracted)"></i>建物の角を回り込む音</span><span><i style="background:var(--path-blocked)"></i>建物に遮られた直線</span><span><i style="background:var(--own)"></i>自車</span><span><i style="background:var(--siren)"></i>救急車</span>'));
+      el('div', { class: 'legend' }, '<span><i style="background:var(--path-direct)"></i>直接音</span><span><i style="background:var(--path-diffracted)"></i>建物の角を回り込む音</span><span><i style="background:var(--path-reflected)"></i>壁で反射する音</span><span><i style="background:var(--path-blocked)"></i>建物に遮られた直線</span><span><i style="background:var(--own)"></i>自車</span><span><i style="background:var(--siren)"></i>救急車</span>'));
     const scrub = el('div', { class: 'scrub' });
     const play = el('button', { class: 'btn small', type: 'button' }, '▶ 再生');
     const range = el('input', { type: 'range', min: String(e.tStart), max: String(Math.min(e.tEnd, log.frames[log.frames.length - 1].t)), step: '0.05' }) as HTMLInputElement;

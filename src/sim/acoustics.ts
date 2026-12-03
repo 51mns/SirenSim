@@ -2,7 +2,8 @@
  * 音響物理（純粋関数）。Web Audio と結果画面の両方がここを使うので、
  * 「聞こえる音」と「グラフの値」は必ず同じ計算から出る。
  */
-import { SPEED_OF_SOUND, SIREN, AIR_ABSORPTION_1K, DIFFRACTION, LISTENER, WINDOW, type CarModel } from './assumptions';
+import { SPEED_OF_SOUND, SIREN, AIR_ABSORPTION_1K, DIFFRACTION, LISTENER, WINDOW, GROUND, FACADE, type CarModel } from './assumptions';
+import { type C, c as cx, add, mul, div, cexp, abs, scale, delanyBazley, sphericalQ } from './ground';
 import type { Building } from './course';
 import type { WindowState } from './types';
 
@@ -28,6 +29,18 @@ export interface PathResult {
   tlDb: number;
   /** 車の正面から見た音の方向 [rad]（右が正） */
   azimuth: number;
+  /** 壁で反射した音（強い順、最大4本）。車外の音圧と、遮音後の音圧 */
+  reflections: Reflection[];
+  /** 反射を除いた主経路（直接音・回折音＋地面反射）の遮音後の音圧 */
+  mainInHigh: number; mainInLow: number;
+}
+
+export interface Reflection {
+  point: P2;            // 壁で反射する点
+  outHigh: number; outLow: number;
+  inHigh: number; inLow: number;
+  pathLength: number;
+  azimuth: number;
 }
 
 const LOG10 = Math.log10;
@@ -48,34 +61,80 @@ export function speakerPositions(src: Pose) {
   return { center: { x: cx, y: cy }, speakers: out };
 }
 
+const betaCache = new Map<number, C>();
+function groundBeta(f: number): C {
+  let b = betaCache.get(f);
+  if (!b) { b = div(cx(1), delanyBazley(f, GROUND.flowResistivity.value)); betaCache.set(f, b); }
+  return b;
+}
+
 /**
- * 2つのスピーカーの干渉と指向性による、点 P 方向への音圧の倍率（正面を1とした比）。
- * 各スピーカーから P までの実際の距離で位相を計算するので、打ち消し合う角度は自然に現れる。
+ * 2つのスピーカーの干渉・指向性・地面反射による、点 P 方向への音圧の倍率
+ * （スピーカー中心から P までの距離 rc の自由空間の点音源を1とした比）。
+ * 各スピーカーとその地面の鏡像から P までの実際の距離で位相を計算するので、
+ * スピーカー同士が打ち消し合う角度や、地面の反射との干渉は自然に現れる。
+ * ground=false で地面反射なし（自由空間）。
  */
-export function radiationGain(src: Pose, target: P2, targetZ: number, f: number): number {
-  const { speakers } = speakerPositions(src);
+export function radiationGain(src: Pose, target: P2, targetZ: number, f: number, ground = true): number {
+  const { speakers, center } = speakerPositions(src);
   const k = (2 * Math.PI * f) / SPEED_OF_SOUND;
   const back = SIREN.directivityBackLoss.value;
   const zs = SIREN.speakerHeight.value;
-  const { center } = speakerPositions(src);
   const rc = Math.hypot(target.x - center.x, target.y - center.y, targetZ - zs);
-  let re = 0, im = 0, pow = 0;
+  const beta = groundBeta(f);
+  let sum: C = cx(0); let pow = 0;
   for (const s of speakers) {
-    const dx = target.x - s.x, dy = target.y - s.y, dz = targetZ - zs;
-    const r = Math.hypot(dx, dy, dz);
-    const cos = (dx * src.hx + dy * src.hy) / Math.max(Math.hypot(dx, dy), 1e-6);
+    const dx = target.x - s.x, dy = target.y - s.y;
+    const rh = Math.hypot(dx, dy);
+    const cos = (dx * src.hx + dy * src.hy) / Math.max(rh, 1e-6);
     const d = Math.pow(10, (-back * (1 - cos) / 2) / 20);
-    re += (d * Math.cos(-k * r)) / r;
-    im += (d * Math.sin(-k * r)) / r;
-    pow += (d * rc / r) ** 2;
+    const r1 = Math.hypot(rh, targetZ - zs);
+    sum = add(sum, scale(cexp({ re: 0, im: k * r1 }), d / r1));
+    pow += (d * rc / r1) ** 2;
+    if (ground) {
+      const r2 = Math.hypot(rh, targetZ + zs);
+      const Q = sphericalQ(k, r2, (targetZ + zs) / r2, beta);
+      sum = add(sum, mul(Q, scale(cexp({ re: 0, im: k * r2 }), d / r2)));
+      pow += (abs(Q) * d * rc / r2) ** 2;
+    }
   }
   const n = speakers.length;
-  const coh2 = ((re * re + im * im) * rc * rc) / (n * n); // 完全に揃った干渉（正面で1）
-  const inc2 = pow / n;                                    // 位相が乱れた場合（正面で1）
-  // 実際の道路では地面・建物の反射や空気の揺らぎで打ち消しは完全にならない。
-  // その分を「位相がばらばらな成分」として混ぜ、谷の深さを interferenceFloorDb で止める。
+  const coh2 = (abs(sum) ** 2 * rc * rc) / (n * n); // 位相のそろった和
+  const inc2 = pow / n;                              // 位相がばらばらの場合
+  // 車体による散乱や空気の揺らぎで打ち消しは完全にはならない。その分を位相がばらばらな成分として混ぜる
   const w = Math.pow(10, SIREN.interferenceFloorDb.value / 10);
   return Math.sqrt((1 - w) * coh2 + w * inc2);
+}
+
+/** 建物のない場所での、点 target（高さ z）の音圧 [dB SPL]。ground=false で地面反射なし */
+export function openFieldLevel(src: Pose, target: P2, z: number, f: number, ground = true) {
+  const { center } = speakerPositions(src);
+  const zs = SIREN.speakerHeight.value, rRef = SIREN.refDistance.value;
+  const r = Math.hypot(target.x - center.x, target.y - center.y, z - zs);
+  const L0 = ground ? sourceLevel(f) : sourceLevelFree(f);
+  return L0 - 20 * Math.log10(r / rRef) + 20 * Math.log10(Math.max(radiationGain(src, target, z, f, ground), 1e-9))
+    - (airAbsorption(f, r) - airAbsorption(f, rRef));
+}
+/** 地面がない場合の音源の強さ（比較用） */
+export function sourceLevelFree(f: number) {
+  const fwd = SIREN.speakerForwardOffset.value, rRef = SIREN.refDistance.value;
+  const g = radiationGain({ x: 0, y: 0, hx: 0, hy: 1 }, { x: 0, y: fwd + rRef }, SIREN.refMicHeight.value, f, false);
+  const rcRef = Math.hypot(rRef, SIREN.refMicHeight.value - SIREN.speakerHeight.value);
+  return SIREN.refLevel.value - 20 * Math.log10(g) + 20 * Math.log10(rcRef / rRef);
+}
+
+/** 基準（前方20m・マイク高さ1.5mで 90dB）を満たす音源の強さ [dB]。地面反射込みで合わせる */
+const srcLevelCache = new Map<number, number>();
+export function sourceLevel(f: number) {
+  let L = srcLevelCache.get(f);
+  if (L === undefined) {
+    const fwd = SIREN.speakerForwardOffset.value, rRef = SIREN.refDistance.value;
+    const g = radiationGain({ x: 0, y: 0, hx: 0, hy: 1 }, { x: 0, y: fwd + rRef }, SIREN.refMicHeight.value, f);
+    const rcRef = Math.hypot(rRef, SIREN.refMicHeight.value - SIREN.speakerHeight.value);
+    L = SIREN.refLevel.value - 20 * Math.log10(g) + 20 * Math.log10(rcRef / rRef);
+    srcLevelCache.set(f, L);
+  }
+  return L;
 }
 
 export function airAbsorption(f: number, r: number) {
@@ -152,7 +211,7 @@ export function transmissionLoss(f: number, azimuth: number, ca: CarAcoustics): 
 export function computePath(src: Pose, lst: Pose, buildings: Building[], ca: CarAcoustics): PathResult {
   const zs = SIREN.speakerHeight.value, zl = LISTENER.earHeight.value;
   const fH = SIREN.freqHigh.value, fL = SIREN.freqLow.value;
-  const Lref = SIREN.refLevel.value, rRef = SIREN.refDistance.value;
+  const rRef = SIREN.refDistance.value;
   const { center } = speakerPositions(src);
   const S: P2 = center, Lp: P2 = { x: lst.x, y: lst.y };
   const direct = Math.hypot(S.x - Lp.x, S.y - Lp.y, zs - zl);
@@ -163,9 +222,14 @@ export function computePath(src: Pose, lst: Pose, buildings: Building[], ca: Car
   const near = buildings.filter((b) => b.x1 > minX && b.x0 < maxX && b.y1 > minY && b.y0 < maxY);
   const blockers = near.filter((b) => segmentThroughRect(S, Lp, b) > 0);
 
-  const freeLevel = (f: number, toward: P2, towardZ: number, r: number) =>
-    Lref - 20 * LOG10(r / rRef) + dB(radiationGain(src, toward, towardZ, f))
-    - (airAbsorption(f, r) - airAbsorption(f, rRef)); // 基準の 90dB は20m地点の実測値なので、空気吸収も20mとの差だけ引く
+  // toward: 音が出ていく方向の点。r: 経路の長さ。地面反射の干渉は「toward の方向に r だけ離れた点」で計算する
+  const freeLevel = (f: number, toward: P2, towardZ: number, r: number) => {
+    const dx = toward.x - S.x, dy = toward.y - S.y, d = Math.hypot(dx, dy) || 1;
+    const rh = Math.sqrt(Math.max(r * r - (towardZ - zs) ** 2, 0.01));
+    const virt = { x: S.x + (dx / d) * rh, y: S.y + (dy / d) * rh };
+    return sourceLevel(f) - 20 * LOG10(r / rRef) + dB(radiationGain(src, virt, towardZ, f))
+      - (airAbsorption(f, r) - airAbsorption(f, rRef)); // 基準の 90dB は20m地点の実測値なので、空気吸収も20mとの差だけ引く
+  };
 
   let kind: PathKind = 'direct';
   let corner: P2 | null = null;
@@ -176,14 +240,7 @@ export function computePath(src: Pose, lst: Pose, buildings: Building[], ca: Car
 
   if (blockers.length === 0) {
     // 見通しあり。ただし建物の角に近いと少し減衰する（N<0 の領域）→ 境目で音が跳ねない
-    let lossH = 0, lossL = 0;
-    for (const b of near) for (const c of corners(b)) {
-      const dSeg = distToSegment(c, S, Lp);
-      if (dSeg > 12) continue;
-      const delta = Math.hypot(S.x - c.x, S.y - c.y) + Math.hypot(c.x - Lp.x, c.y - Lp.y) - Math.hypot(S.x - Lp.x, S.y - Lp.y);
-      lossH = Math.max(lossH, diffractionLoss((-2 * delta * fH) / SPEED_OF_SOUND));
-      lossL = Math.max(lossL, diffractionLoss((-2 * delta * fL) / SPEED_OF_SOUND));
-    }
+    const [lossH, lossL] = edgeLoss(S, Lp, near, fH, fL);
     outH = freeLevel(fH, Lp, zl, direct) - lossH;
     outL = freeLevel(fL, Lp, zl, direct) - lossL;
     occl = lossH;
@@ -243,10 +300,87 @@ export function computePath(src: Pose, lst: Pose, buildings: Building[], ca: Car
   const azimuth = relativeAzimuth(lst, ap);
   const tlH = transmissionLoss(fH, azimuth, ca);
   const tlL = transmissionLoss(fL, azimuth, ca);
+
+  // 壁での1回反射（鏡像法）。直接音とは向きも経路長も違い、走行中は位相がすぐ変わるのでエネルギーで足す
+  const refl: Reflection[] = [];
+  const reachable = reflectionCandidates(S, Lp, buildings);
+  for (const rc of reachable) {
+    const { point, image, rho, edgeW, bld } = rc;
+    const r = Math.hypot(image.x - S.x, image.y - S.y, zl - zs);
+    const others = near.filter((x) => x !== bld); // 反射する壁の端は edgeW で扱う
+    const [eH, eL] = [edgeLoss(S, point, others, fH, fL), edgeLoss(point, Lp, others, fH, fL)];
+    const extra = 10 * LOG10(rho * edgeW);
+    const oh = freeLevel(fH, image, zl, r) + extra - Math.max(eH[0], eL[0]);
+    const ol = freeLevel(fL, image, zl, r) + extra - Math.max(eH[1], eL[1]);
+    const az = relativeAzimuth(lst, point);
+    refl.push({ point, outHigh: oh, outLow: ol, inHigh: oh - transmissionLoss(fH, az, ca), inLow: ol - transmissionLoss(fL, az, ca), pathLength: r, azimuth: az });
+  }
+  refl.sort((a, b) => Math.max(b.inHigh, b.inLow) - Math.max(a.inHigh, a.inLow));
+  const mainInH = outH - tlH, mainInL = outL - tlL;
+  const tot = (main: number, k: 'outHigh' | 'outLow' | 'inHigh' | 'inLow') => dbSum(main, ...refl.map((x) => x[k]));
   return {
-    kind, outHigh: outH, outLow: outL, inHigh: outH - tlH, inLow: outL - tlL,
+    kind, outHigh: tot(outH, 'outHigh'), outLow: tot(outL, 'outLow'), inHigh: tot(mainInH, 'inHigh'), inLow: tot(mainInL, 'inLow'),
     apparent: ap, corner, pathLength, directDistance: direct, occlusionDb: occl, tlDb: tlH, azimuth,
+    reflections: refl.slice(0, 4).map((x) => ({ ...x, point: { x: +x.point.x.toFixed(2), y: +x.point.y.toFixed(2) } })),
+    mainInHigh: mainInH, mainInLow: mainInL,
   };
+}
+
+/** 見通しがあっても、線分の近くに建物の角があると少し減衰する（Kurze–Anderson の N<0 側）。[960Hz, 770Hz] */
+function edgeLoss(a: P2, b: P2, near: Building[], fH: number, fL: number): [number, number] {
+  let lossH = 0, lossL = 0;
+  const dAB = Math.hypot(a.x - b.x, a.y - b.y);
+  for (const bd of near) for (const c of corners(bd)) {
+    if (distToSegment(c, a, b) > 12) continue;
+    const delta = Math.hypot(a.x - c.x, a.y - c.y) + Math.hypot(c.x - b.x, c.y - b.y) - dAB;
+    lossH = Math.max(lossH, diffractionLoss((-2 * delta * fH) / SPEED_OF_SOUND));
+    lossL = Math.max(lossL, diffractionLoss((-2 * delta * fL) / SPEED_OF_SOUND));
+  }
+  return [lossH, lossL];
+}
+
+interface ReflCandidate { point: P2; image: P2; rho: number; edgeW: number; bld: Building }
+/**
+ * 鏡像法による壁での1回反射。建物の4面それぞれについて、聴取者を壁の面で折り返した鏡像を作り、
+ * 音源→鏡像の直線が壁を横切る点を反射点とする。音源→反射点、反射点→聴取者が他の建物で遮られないものだけ使う。
+ * 壁の端に近い反射点は、フレネル帯の一部しか壁に当たらないので弱める（端をまたいでも音が跳ねない）。
+ */
+export function reflectionCandidates(S: P2, Lp: P2, buildings: Building[]): ReflCandidate[] {
+  const out: ReflCandidate[] = [];
+  const minX = Math.min(S.x, Lp.x) - 60, maxX = Math.max(S.x, Lp.x) + 60;
+  const minY = Math.min(S.y, Lp.y) - 60, maxY = Math.max(S.y, Lp.y) + 60;
+  const near = buildings.filter((b) => b.x1 > minX && b.x0 < maxX && b.y1 > minY && b.y0 < maxY);
+  const lambda = SPEED_OF_SOUND / SIREN.freqHigh.value;
+  for (const b of near) {
+    const rho = b.kind === 'office'
+      ? (1 - FACADE.officeAbsorption.value) * (1 - FACADE.officeScattering.value)
+      : (1 - FACADE.houseAbsorption.value) * (1 - FACADE.houseScattering.value);
+    // 面: axis 0 は x=const の面（法線 ±x）、axis 1 は y=const の面
+    const faces: [0 | 1, number, number, number, number][] = [
+      [0, b.x0, -1, b.y0, b.y1], [0, b.x1, 1, b.y0, b.y1],
+      [1, b.y0, -1, b.x0, b.x1], [1, b.y1, 1, b.x0, b.x1],
+    ];
+    for (const [axis, pos, ns, lo, hi] of faces) {
+      const sA = axis === 0 ? S.x : S.y, lA = axis === 0 ? Lp.x : Lp.y;
+      if ((sA - pos) * ns < 0.3 || (lA - pos) * ns < 0.3) continue; // 両方が壁の外側にいる
+      const imgA = 2 * pos - lA;
+      const t = (pos - sA) / (imgA - sA);
+      const sB = axis === 0 ? S.y : S.x, lB = axis === 0 ? Lp.y : Lp.x;
+      const along = sB + (lB - sB) * t;
+      // 壁の端からの距離（内側が正）とフレネル帯の半径
+      const e = Math.min(along - lo, hi - along);
+      const d1 = Math.hypot(pos - sA, along - sB), d2 = Math.hypot(pos - lA, along - lB);
+      const a = Math.sqrt((lambda * d1 * d2) / Math.max(d1 + d2, 1e-6));
+      if (e < -a) continue;
+      const edgeW = Math.min(1, Math.max(0, 0.5 + e / (2 * a))) ** 2;
+      if (edgeW < 0.01) continue;
+      const point = axis === 0 ? { x: pos + ns * 0.05, y: along } : { x: along, y: pos + ns * 0.05 };
+      if (blocked(S, point, near) || blocked(point, Lp, near)) continue;
+      const image = axis === 0 ? { x: imgA, y: Lp.y } : { x: Lp.x, y: imgA };
+      out.push({ point, image, rho, edgeW, bld: b });
+    }
+  }
+  return out;
 }
 
 /** 聴取者の正面を0、右を正とした方向 [rad] */

@@ -19,17 +19,19 @@
 
 | 物理現象 | 内容 |
 |---|---|
-| 距離減衰・空気吸収 | 正面20mで90dB（法令上の下限）を基準に、距離が2倍で約-6dB、空気吸収は20mとの差だけを引く |
-| 2スピーカーの干渉・指向性 | 30cm間隔の2個のスピーカーからの音を、960Hz/770Hzそれぞれ位相込みで合成（打ち消し角 約36.5°/47.9°）。反射や空気の揺らぎで完全には消えないとして、谷の深さは正面比 約-15dB で止める（仮定） |
+| 距離減衰・空気吸収 | 正面20m・高さ1.5mで90dB（法令上の下限、東京消防庁の測定と同じ測り方）を基準に、距離が2倍で約-6dB、空気吸収は20mとの差だけを引く |
+| 地面の反射 | アスファルトでの反射を球面波の反射係数で計算（Delany–Bazley、流れ抵抗は舗装の実測アドミタンス β≈0.007 に合わせる）。直接音と位相込みで合成 |
+| 建物の壁の反射 | 鏡像法で壁ごとの1回反射を計算。吸音率は建材の表、散乱は仮定。反射点が壁の端に近いとフレネル帯の分だけ弱める。いちばん強い反射は別の遅延・方向で再生し、結果の俯瞰マップに紫の線で描く |
+| 2スピーカーの干渉・指向性 | 30cm間隔の2個のスピーカーからの音を、960Hz/770Hzそれぞれ位相込みで合成（打ち消し角 約36.5°/47.9°）。車体の散乱や空気の揺らぎの分として谷の深さは正面比 約-20dB で止める（仮定）。ビルに挟まれた道では壁の反射が別の向きから来るので、谷が埋まる |
 | ドップラー効果 | 音の通り道の長さに合わせて遅延時間を連続的に変えることで自然に発生 |
 | 建物の遮蔽・回折 | 建物の角を回り込む経路と屋根を越える経路（Kurze–Anderson / 前川の近似）。見通しの境目でも音が跳ねない |
-| 車体の遮音 | 車種ごとの遮音量（質量則で周波数依存）、運転席の窓の開け具合 |
+| 車体の遮音 | 一般乗用車で 30dB @1kHz、+6dB/oct（米国運輸省 Volpe 1999 の7車種実測 25〜35 dB(A)、Howard ら 2011）。窓を開けると半開 -7dB・全開 -13dB（文献: 5〜15dB）。車種ごとの ±1〜2dB の差は仮定 |
 | 車内騒音 | ロードノイズ・風切り音・エンジン音・モーター音・エアコン・音楽・雨。レベルは dB(A) で、一般乗用車は 40km/h で約61、60km/h で約66 dB(A) |
 | 立体音響 | HRTF で左右の耳への到来方向を再現 |
 | 再生音量の校正 | 各音源の波形を FFT や OfflineAudioContext で測り、A特性で計算どおりのレベルになるよう音量を決める。音の比は「再生音量」で変わらず、リミッターが効くと画面に表示 |
 | 聞こえやすさ | サイレン周波数付近の臨界帯域（約1ERB）に入る騒音と比べて「聞こえ始め」を推定 |
 
-まだ入れていないもの: FDTDなどの波動解析、建物や地面からの反射、周辺車両、信号、詳しい聴覚マスキングモデル、実測データによる校正。
+まだ入れていないもの: FDTDなどの波動解析、壁での2回以上の反射と散らばった反射音（残響）、周辺車両、信号、詳しい聴覚マスキングモデル、実測データによる校正。
 
 ## 仮定値について
 
@@ -40,6 +42,15 @@
 建物の寸法も仮定値です。住宅は2階建て（軒5.5〜6.5 m、棟まで約7〜9 m、間口9〜13 m、道路から1.5〜4 m下がる）、ビルは3〜11階（階高3.4 m、多くは約18〜38 m）としています。
 
 サイレン音はプログラムで合成しています（第三者の録音は使っていません）。
+
+参考にした文献:
+- 東京消防庁「サイレン音の測定」: https://www.tfd.metro.tokyo.lg.jp/content/safetyreport/000007279.pdf
+- Rapoza, Raslear, Rickley, *Railroad Horn Systems Research*, DOT/FRA/ORD-99/10, 1999（車の挿入損失 25〜35 dB(A)、窓開けで 5〜15 dB 低下）: https://rosap.ntl.bts.gov/view/dot/8447/dot_8447_DS1.pdf
+- Howard, Maddern, Privopoulos, "Acoustic characteristics for effective ambulance sirens", *Acoustics Australia* 39(2), 2011（1kHz以上で30dB超、窓開けで車内騒音+8dB、スピーカー真横-11dB）: https://acoustics.asn.au/journal/2011/2011_39_2_Howard.pdf
+- 岡部「乗用車の走行時における車内音圧レベルと周波数スペクトラム解析」（10車種の車内騒音。40km/hで54〜72 dB(A)）: https://hosei.ecats-library.jp/da/repository/00022544/tamaken_34_p1.pdf
+- NBSIR 78-1541（アスファルト舗装の音響アドミタンス）: https://nvlpubs.nist.gov/nistpubs/Legacy/IR/nbsir78-1541.pdf
+- Heutschi, "Coherent and incoherent reflections at building facades"（外壁の凹凸による散乱）: https://www.ioa.org.uk/system/files/proceedings/k_heutschi_coherent_and_incoherent_reflections_at_building_facades.pdf
+- 建材の吸音率表（pyroomacoustics の材料データベース）: https://pyroomacoustics.readthedocs.io/en/latest/_sources/pyroomacoustics.materials.database.rst.txt
 
 ## 開発
 

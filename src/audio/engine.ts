@@ -10,6 +10,7 @@ import { SIREN, SPEED_OF_SOUND } from '../sim/assumptions';
 import { makeNoise, analyze, aWeightDb, type NoiseKind } from '../sim/spectra';
 import type { BandFractions, NoiseLevels } from '../sim/noise';
 import { DEFAULT_FRACTIONS } from '../sim/noise';
+import { dbSum } from '../sim/acoustics';
 import type { PathResult } from '../sim/acoustics';
 import type { Surface } from '../sim/types';
 import { Music } from './music';
@@ -27,6 +28,9 @@ export class AudioEngine {
   private sirenGateH: GainNode; private sirenGateL: GainNode;
   private sirenSpH: GainNode; private sirenSpL: GainNode;
   private delay: DelayNode; private sirenLp: BiquadFilterNode; private panner: PannerNode;
+  /** いちばん強い壁の反射音（別の遅延・方向で鳴らす） */
+  private echoSpH: GainNode; private echoSpL: GainNode; private echoDelay: DelayNode; private echoLp: BiquadFilterNode; private echoPanner: PannerNode;
+  private echoLen = NaN;
   private oscH: OscillatorNode; private oscL: OscillatorNode;
   private gateScheduledUntil = 0; private gateHigh = true; private sirenOn = false;
   private noise: Partial<Record<NoiseKind, { src: AudioBufferSourceNode; gain: GainNode }>> = {};
@@ -72,6 +76,16 @@ export class AudioEngine {
     this.oscH.connect(this.sirenGateH).connect(this.sirenSpH).connect(norm);
     this.oscL.connect(this.sirenGateL).connect(this.sirenSpL).connect(norm);
     norm.connect(this.delay).connect(this.sirenLp).connect(this.panner).connect(this.master);
+    // 反射音のチェーン（同じ発振器・同じピーポーの切り替えを共有し、経路長と方向だけが違う）
+    this.echoSpH = ctx.createGain(); this.echoSpH.gain.value = 0;
+    this.echoSpL = ctx.createGain(); this.echoSpL.gain.value = 0;
+    const normE = ctx.createGain(); normE.gain.value = 1 / hNorm;
+    this.echoDelay = ctx.createDelay(5);
+    this.echoLp = ctx.createBiquadFilter(); this.echoLp.type = 'lowpass'; this.echoLp.frequency.value = 4000;
+    this.echoPanner = new PannerNode(ctx, { panningModel: 'HRTF', distanceModel: 'linear', rolloffFactor: 0, refDistance: 1, maxDistance: 1e4 });
+    this.sirenGateH.connect(this.echoSpH).connect(normE);
+    this.sirenGateL.connect(this.echoSpL).connect(normE);
+    normE.connect(this.echoDelay).connect(this.echoLp).connect(this.echoPanner).connect(this.master);
 
     // エンジン（点火周波数ののこぎり波＋半分の周波数）
     const eng = engineChain(ctx);
@@ -212,6 +226,8 @@ export class AudioEngine {
     const t = this.ctx.currentTime;
     for (const g of [this.sirenGateH, this.sirenGateL]) { g.gain.cancelScheduledValues(t); setT(g.gain, 0, t, 0.05); }
     setT(this.sirenSpH.gain, 0, t, 0.05); setT(this.sirenSpL.gain, 0, t, 0.05);
+    setT(this.echoSpH.gain, 0, t, 0.05); setT(this.echoSpL.gain, 0, t, 0.05);
+    this.echoLen = NaN;
   }
 
   private scheduleGates() {
@@ -232,13 +248,42 @@ export class AudioEngine {
     if (!this.sirenOn) this.sirenStart(path);
     this.scheduleGates();
     const t = this.ctx.currentTime;
-    setT(this.sirenSpH.gain, amp(path.inHigh), t, TC);
-    setT(this.sirenSpL.gain, amp(path.inLow), t, TC);
+    // 主経路（直接音・回折音＋地面反射）と、2番目以降の反射はまとめて主経路のチェーンで鳴らす。
+    // いちばん強い反射だけ、別の遅延と方向で鳴らす（ドップラーの量や来る方向が違うのが聞こえる）
+    const echo = path.reflections[0];
+    const rest = path.reflections.slice(1);
+    const mainH = dbSum(path.mainInHigh, ...rest.map((r) => r.inHigh));
+    const mainL = dbSum(path.mainInLow, ...rest.map((r) => r.inLow));
+    setT(this.sirenSpH.gain, amp(mainH), t, TC);
+    setT(this.sirenSpL.gain, amp(mainL), t, TC);
+    if (echo) {
+      const d = fin(Math.min(4.9, echo.pathLength / SPEED_OF_SOUND), 0.1);
+      if (!(Math.abs(echo.pathLength - this.echoLen) < 1.5)) {
+        // 別の壁に切り替わった: いったん音を絞ってから遅延を跳ばす（ぷつっという音を出さない）
+        for (const g of [this.echoSpH.gain, this.echoSpL.gain]) { g.cancelScheduledValues(t); g.setTargetAtTime(0, t, 0.005); }
+        this.echoDelay.delayTime.cancelScheduledValues(t);
+        this.echoDelay.delayTime.setValueAtTime(d, t + 0.03);
+        this.echoSpH.gain.setTargetAtTime(fin(amp(echo.inHigh)), t + 0.03, TC);
+        this.echoSpL.gain.setTargetAtTime(fin(amp(echo.inLow)), t + 0.03, TC);
+      } else {
+        this.echoDelay.delayTime.linearRampToValueAtTime(d, t + Math.max(frameDt, 0.01));
+        setT(this.echoSpH.gain, amp(echo.inHigh), t, TC);
+        setT(this.echoSpL.gain, amp(echo.inLow), t, TC);
+      }
+      this.echoLen = echo.pathLength;
+      setT(this.echoPanner.positionX, Math.sin(echo.azimuth), t, TC);
+      setT(this.echoPanner.positionY, 0, t, TC);
+      setT(this.echoPanner.positionZ, -Math.cos(echo.azimuth), t, TC);
+    } else {
+      setT(this.echoSpH.gain, 0, t, TC); setT(this.echoSpL.gain, 0, t, TC);
+      this.echoLen = NaN;
+    }
     // 距離に応じて遅延を連続的に変える → ドップラー効果が自然に生じる
     this.delay.delayTime.linearRampToValueAtTime(fin(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), 0.1), t + Math.max(frameDt, 0.01));
     // 回折・遮音が大きいほど倍音（高い成分）が削られる（仮定）。基本波（960/770Hz）は削らないよう下限 2200Hz
     const fc = Math.max(2200, Math.min(9000, 9000 * Math.pow(10, -(path.occlusionDb * 0.9 + (path.tlDb - 20) * 0.6) / 40)));
     setT(this.sirenLp.frequency, fin(fc, 4000), t, TC);
+    setT(this.echoLp.frequency, fin(Math.max(2200, Math.min(9000, 9000 * Math.pow(10, -((path.tlDb - 20) * 0.6) / 40))), 4000), t, TC);
     // 方向（聴取者の正面が -Z、右が +X）
     const az = path.azimuth;
     setT(this.panner.positionX, Math.sin(az), t, TC);

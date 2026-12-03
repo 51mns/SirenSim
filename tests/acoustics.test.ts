@@ -1,4 +1,5 @@
-import { radiationGain, diffractionLoss, computePath, segmentThroughRect, airAbsorption, transmissionLoss } from '../src/sim/acoustics';
+import { radiationGain, diffractionLoss, computePath, segmentThroughRect, airAbsorption, transmissionLoss, openFieldLevel } from '../src/sim/acoustics';
+import { faddeeva, sphericalQ, delanyBazley, div, c as cplx, abs as cabs } from '../src/sim/ground';
 import { CAR_MODELS } from '../src/sim/assumptions';
 import { generateCourse } from '../src/sim/course';
 import { DEFAULT_SETTINGS } from '../src/sim/types';
@@ -25,23 +26,39 @@ const n960 = nullAngle(960), n770 = nullAngle(770);
 ok(Math.abs(n960.best - 36.6) < 0.8, `960Hz の打ち消し角 ${n960.best.toFixed(1)}°（理論値 約36〜37°）`);
 ok(Math.abs(n770.best - 47.9) < 0.8, `770Hz の打ち消し角 ${n770.best.toFixed(1)}°（理論値 約47〜48°）`);
 const nullDb = 20 * Math.log10(n960.bestG);
-ok(nullDb < -10 && nullDb > -20, `打ち消し角での谷の深さ ${nullDb.toFixed(1)} dB（反射などで完全には消えない: -10〜-20dB）`);
+ok(nullDb < -14 && nullDb > -26, `打ち消し角での谷の深さ ${nullDb.toFixed(1)} dB（建物がない道。車体の散乱などで完全には消えない）`);
 
-// 2. 正面20mで90dB
+// 2. 正面20m・マイク高さ1.5mで90dB（地面反射込み。法令の測り方に合わせる）
 const car = CAR_MODELS[1];
-const p20 = computePath(src, { x: 0, y: 2.3 + 20, hx: 0, hy: -1 }, [], { car, window: 'closed' });
-ok(Math.abs(p20.outHigh - 90) < 0.05 && Math.abs(p20.outLow - 90) < 0.05, `正面20mの車外音圧 ${p20.outHigh.toFixed(2)} / ${p20.outLow.toFixed(2)} dB（基準 90dB）`);
-// 2b. 距離が2倍で -6.02dB と空気吸収の差だけ下がる
+for (const f of [960, 770]) {
+  const L = openFieldLevel(src, { x: 0, y: 2.3 + 20 }, 1.5, f);
+  ok(Math.abs(L - 90) < 0.05, `${f}Hz: 正面20m・高さ1.5mの音圧 ${L.toFixed(2)} dB（基準 90dB）`);
+}
+// 2b. 地面がなければ、距離が2倍で -6.02dB と空気吸収の差だけ下がる
+for (const d of [10, 20, 40, 80]) {
+  const a = openFieldLevel(src, { x: 0, y: 2.3 + d }, 1.2, 960, false), b = openFieldLevel(src, { x: 0, y: 2.3 + 2 * d }, 1.2, 960, false);
+  const ra = Math.hypot(d, 0.7), rb = Math.hypot(2 * d, 0.7);
+  const expect = -20 * Math.log10(rb / ra) - (airAbsorption(960, rb) - airAbsorption(960, ra));
+  ok(Math.abs((b - a) - expect) < 0.05, `地面なし ${d}m→${2 * d}m: ${(b - a).toFixed(2)} dB（期待 ${expect.toFixed(2)}）`);
+}
+// 2c. 地面反射: Faddeeva 関数の精度、アスファルトのアドミタンス、運転席の高さでの効果
 {
-  const at = (d: number) => computePath(src, { x: 0, y: 2.3 + d, hx: 0, hy: -1 }, [], { car, window: 'closed' });
-  for (const d of [10, 20, 40, 80]) {
-    const a = at(d), b = at(2 * d);
-    const ra = Math.hypot(d, 0.7), rb = Math.hypot(2 * d, 0.7);
-    const expect = -20 * Math.log10(rb / ra) - (airAbsorption(960, rb) - airAbsorption(960, ra));
-    const step = b.outHigh - a.outHigh;
-    ok(Math.abs(step - expect) < 0.05, `${d}m→${2 * d}m: ${step.toFixed(2)} dB（期待 ${expect.toFixed(2)}）`);
+  const w = faddeeva({ re: 1, im: 0 });
+  ok(Math.abs(w.re - Math.exp(-1)) < 1e-4 && Math.abs(w.im - 0.607158) < 1e-4, `W(1) = ${w.re.toFixed(5)} + ${w.im.toFixed(5)}i（理論値 0.36788 + 0.60716i）`);
+  const w3 = faddeeva({ re: 3, im: 0 });
+  ok(Math.abs(w3.im - 0.201157) < 1e-4, `W(3) の虚部 ${w3.im.toFixed(5)}（理論値 0.20116）`);
+  const beta = cabs(div(cplx(1), delanyBazley(1000, 20000)));
+  ok(beta > 0.005 && beta < 0.01, `アスファルトの規準化アドミタンス |β| = ${beta.toFixed(4)}（実測 約0.007）`);
+  const k = 2 * Math.PI * 960 / 343;
+  const qNear = cabs(sphericalQ(k, 10, 0.17, div(cplx(1), delanyBazley(960, 20000))));
+  ok(qNear > 0.9 && qNear < 1.05, `近距離では地面はほぼ完全に反射 |Q| = ${qNear.toFixed(3)}`);
+  for (const d of [20, 40, 80, 160]) {
+    const g = openFieldLevel(src, { x: 0, y: 2.3 + d }, 1.2, 960), f0 = openFieldLevel(src, { x: 0, y: 2.3 + d }, 1.2, 960, false);
+    ok(g - f0 > -1 && g - f0 < 3, `${d}m・耳の高さ: 地面ありとなしの差 ${(g - f0).toFixed(1)} dB`);
   }
 }
+const p20 = computePath(src, { x: 0, y: 2.3 + 20, hx: 0, hy: -1 }, [], { car, window: 'closed' });
+ok(Math.abs(p20.outHigh - openFieldLevel(src, { x: 0, y: 2.3 + 20 }, 1.2, 960)) < 0.01, `経路計算と開けた場所の式が一致 (${p20.outHigh.toFixed(2)} dB)`);
 
 // 3. 回折減衰は N=0 の前後で連続
 ok(Math.abs(diffractionLoss(-1e-4) - diffractionLoss(1e-4)) < 0.1, `N=0 付近で連続 (${diffractionLoss(-1e-4).toFixed(2)} / ${diffractionLoss(1e-4).toFixed(2)})`);
@@ -64,7 +81,34 @@ ok(shadow.kind !== 'direct' && shadow.occlusionDb > 8, `陰の中では ${shadow
 // 5. 窓を開けると車内のサイレンが大きくなる
 const closed = computePath(src, { x: 3, y: 40, hx: 0, hy: 1 }, [], { car, window: 'closed' });
 const open = computePath(src, { x: 3, y: 40, hx: 0, hy: 1 }, [], { car, window: 'open' });
-ok(open.inHigh - closed.inHigh > 12, `窓全開で車内のサイレンが ${(open.inHigh - closed.inHigh).toFixed(1)} dB 大きい`);
+ok(open.inHigh - closed.inHigh >= 5 && open.inHigh - closed.inHigh <= 15, `窓全開で車内のサイレンが ${(open.inHigh - closed.inHigh).toFixed(1)} dB 大きい（文献: 5〜15dB）`);
+// 5b. 建物の壁の反射: ビルに挟まれた道では、打ち消し角でも壁の反射で音が埋まる
+{
+  const walls = [] as typeof bld;
+  for (let y = -200; y < 200; y += 14) {
+    walls.push({ x0: 16, x1: 28, y0: y, y1: y + 12, h: 15, roof: 0, kind: 'office', ridge: 'x' });
+    walls.push({ x0: -28, x1: -16, y0: y, y1: y + 12, h: 15, roof: 0, kind: 'office', ridge: 'x' });
+  }
+  // 幅32mの大通り。救急車から見て 36.6°（960Hzの打ち消し角）の方向に自車がいる
+  const ang = 36.6 * Math.PI / 180, R = 40;
+  const amb = { x: 11, y: 2.3 + R * Math.cos(ang), hx: 0, hy: -1 };
+  const lst = { x: 11 - R * Math.sin(ang), y: 0, hx: 0, hy: 1 };
+  const openP = computePath(amb, lst, [], { car, window: 'closed' });
+  const canP = computePath(amb, lst, walls, { car, window: 'closed' });
+  ok(canP.reflections.length >= 2, `ビルに挟まれた道で反射経路 ${canP.reflections.length} 本`);
+  ok(canP.outHigh - openP.outHigh > 3, `打ち消し角: 開けた道 ${openP.outHigh.toFixed(1)} dB → ビルの谷間 ${canP.outHigh.toFixed(1)} dB（反射で埋まる）`);
+  // 反射の強さは鏡像の距離と壁の反射率どおり
+  const r0 = canP.reflections[0];
+  ok(r0.outHigh < openFieldLevel(amb, { x: lst.x, y: lst.y }, 1.2, 960) + 10, `いちばん強い反射 ${r0.outHigh.toFixed(1)} dB（直接音より極端に強くならない）`);
+  // 救急車が壁沿いに動いても、反射込みの音圧が急に跳ねない
+  let maxStep = 0, prev = NaN;
+  for (let y = 20; y < 120; y += 0.25) {
+    const p = computePath({ x: 5, y, hx: 0, hy: -1 }, { x: -5, y: 0, hx: 0, hy: 1 }, walls, { car, window: 'closed' });
+    if (!isNaN(prev)) maxStep = Math.max(maxStep, Math.abs(p.outHigh - prev));
+    prev = p.outHigh;
+  }
+  ok(maxStep < 1.5, `救急車が0.25m動くごとの音圧変化の最大 ${maxStep.toFixed(2)} dB（反射の出入りで跳ねない）`);
+}
 
 // 6. コースは同じシードで同じになる
 const c1 = generateCourse(DEFAULT_SETTINGS), c2 = generateCourse(DEFAULT_SETTINGS);
@@ -122,6 +166,8 @@ for (const c of CAR_MODELS) {
     const t = totalNoise(noiseLevels(v, 0, sedan, st));
     ok(t >= 58 && t <= 68, `一般乗用車 ${v}km/h の車内騒音 ${t.toFixed(1)} dB(A)（58〜68）`);
   }
+  const op = totalNoise(noiseLevels(40, 0, sedan, { ...st, window: 'open' })) - totalNoise(noiseLevels(40, 0, sedan, st));
+  ok(op >= 6 && op <= 10, `40km/hで窓を開けると車内騒音が +${op.toFixed(1)} dB（文献: 市街地で +8 dB）`);
 }
 // 9. 周波数分析の確認: 帯域中心(865Hz)の純音は A特性でほぼ0dB、臨界帯域にほぼ全部入る
 {

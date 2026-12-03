@@ -49,6 +49,9 @@ export function explain(log: RunLog, e: EventResult): string {
   const parts: string[] = [];
   const car = CAR_MODELS.find((c) => c.id === log.settings.carId)!;
   if (p.occlusionDb > 3) parts.push(`建物に遮られ、回り込んだ音は約${fmt(p.occlusionDb, 0)} dB弱まっていました`);
+  const refl = (p.reflections ?? [])[0];
+  if (refl && Math.max(refl.inHigh, refl.inLow) > Math.max(p.mainInHigh ?? -Infinity, p.mainInLow ?? -Infinity) - 3)
+    parts.push('建物の壁で反射した音も、直接届く音と同じくらいの大きさで届いていました');
   parts.push(`${car.label}の車体${log.settings.window === 'closed' ? 'と閉じた窓' : ''}で約${fmt(p.tlDb, 0)} dB遮られていました`);
   parts.push(`耳元のサイレンは約${fmt(f.siren, 0)} dB、同じ周波数帯の車内騒音は約${fmt(f.noiseBand, 0)} dBでした`);
   if (p.directDistance > 0) parts.push(`（救急車まで約${fmt(p.directDistance, 0)} m）`);
@@ -157,6 +160,17 @@ export function drawMap(cv: HTMLCanvasElement, course: Course, log: RunLog, e: E
     const p = f.path;
     const L = P(ownLaneX() + 0.35, f.y);
     const S = P(f.amb.x + f.amb.hx * 2.3, f.amb.y + f.amb.hy * 2.3);
+    // 壁での反射（強いほど太く濃く）。主経路より下に描く
+    const strongest = Math.max(p.inHigh, p.inLow);
+    for (const r of p.reflections ?? []) {
+      const rel = Math.max(r.inHigh, r.inLow) - strongest; // 0 に近いほど強い
+      if (rel < -25) continue;
+      const R = P(r.point.x, r.point.y);
+      g.strokeStyle = css('--path-reflected'); g.globalAlpha = Math.max(0.3, 1 + rel / 25); g.lineWidth = Math.max(1, 2.5 + rel / 10);
+      g.beginPath(); g.moveTo(...S); g.lineTo(...R); g.lineTo(...L); g.stroke();
+      g.fillStyle = css('--path-reflected'); g.beginPath(); g.arc(R[0], R[1], 3, 0, Math.PI * 2); g.fill();
+      g.globalAlpha = 1;
+    }
     g.lineWidth = 3;
     if (p.kind === 'direct') {
       g.strokeStyle = css('--path-direct'); g.beginPath(); g.moveTo(...S); g.lineTo(...L); g.stroke();
@@ -183,6 +197,11 @@ export function drawMap(cv: HTMLCanvasElement, course: Course, log: RunLog, e: E
   g.fillStyle = css('--text'); g.font = '12px system-ui, sans-serif';
   const sec = t - e.tCenter;
   g.fillText(`${sec >= 0 ? '+' : ''}${sec.toFixed(1)} 秒  自車 ${(f.v * 3.6).toFixed(0)} km/h  ブレーキ ${(f.brake * 100).toFixed(0)}%`, 8, 16);
-  if (f.path) g.fillText(`サイレン ${f.siren.toFixed(0)} dB / 騒音(同帯域) ${f.noiseBand.toFixed(0)} dB / 遮蔽 ${f.path.occlusionDb.toFixed(0)} dB`, 8, 32);
+  if (f.path) {
+    const nr = f.path.reflections?.length ?? 0;
+    const reflShare = nr ? 10 * Math.log10(f.path.reflections.reduce((s, r) => s + 10 ** (Math.max(r.inHigh, r.inLow) / 10), 0)) - f.siren : -Infinity;
+    g.fillText(`サイレン ${f.siren.toFixed(0)} dB / 騒音(同帯域) ${f.noiseBand.toFixed(0)} dB / 遮蔽 ${f.path.occlusionDb.toFixed(0)} dB`
+      + (nr ? ` / 反射 ${nr}本（全体との差 ${reflShare.toFixed(0)} dB）` : ''), 8, 32);
+  }
 }
 
