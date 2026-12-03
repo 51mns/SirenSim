@@ -23,12 +23,16 @@ export function eventSummary(e: EventResult): { label: string; value: string; to
   });
   if (e.tBrake !== null && e.tDetect !== null) rows.push({ label: '聞こえ始めからブレーキまで', value: `${fmt(e.tBrake - e.tDetect)} 秒` });
   if (e.condAtBrake) rows.push({ label: 'ブレーキ時の道路', value: `片側${e.condAtBrake.lanes}車線・${ENV_LABEL[e.condAtBrake.env]}` });
-  if (e.stopMargin !== null) rows.push({
-    label: '救急車通過時の停止線までの余裕',
-    value: e.stopMargin >= 0 ? `${fmt(e.stopMargin)} m 手前` : `${fmt(-e.stopMargin)} m 超えていた`,
-    tone: e.stopMargin >= 0 ? 'good' : undefined,
-  });
-  if (e.speedAtPass !== null) rows.push({ label: e.dir === 'behind' ? '追い越されたときの速度' : 'すれ違ったときの速度', value: `${fmt(e.speedAtPass, 0)} km/h` });
+  if (e.stopMargin !== null) {
+    const v = e.speedAtPass ?? 0;
+    const stopped = v < 3;
+    const pos = e.stopMargin >= 0 ? `停止線の ${fmt(e.stopMargin)} m 手前` : `停止線を ${fmt(-e.stopMargin)} m 超えていた`;
+    rows.push({
+      label: '救急車が交差点の中心を通ったとき',
+      value: stopped ? `${pos}で停止` : `${pos}（${fmt(v, 0)} km/h で走行中）`,
+      tone: stopped && e.stopMargin >= 0 && !e.contact ? 'good' : 'bad',
+    });
+  } else if (e.speedAtPass !== null) rows.push({ label: e.dir === 'behind' ? '追い越されたときの速度' : 'すれ違ったときの速度', value: `${fmt(e.speedAtPass, 0)} km/h` });
   if (e.contact) rows.push({ label: '接触', value: 'あり（軌跡が重なった）', tone: 'bad' });
   return rows;
 }

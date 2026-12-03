@@ -160,6 +160,7 @@ function evaluate(run: Run): EventResult[] {
       const atC = interpolateFrame(fr, ev.tCenter);
       const stopY = inter.y - inter.halfWidth - 3;
       stopMargin = stopY - (atC.y + 2.1);
+      speedAtPass = atC.v * 3.6;
     } else {
       // すれ違い・追い越しの瞬間（救急車との縦方向の距離が最小）
       let best: Frame | null = null; let bd = Infinity;
