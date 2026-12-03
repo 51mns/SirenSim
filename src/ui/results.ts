@@ -18,7 +18,7 @@ export function eventSummary(e: EventResult): { label: string; value: string; to
   });
   rows.push({
     label: '最初のブレーキ',
-    value: e.tBrake === null ? '操作なし' : `${fmt(e.tCenter - e.tBrake)} 秒前（${fmt(e.distAtBrake, 0)} m）`,
+    value: e.tBrake === null ? '操作なし' : `${e.tBrake <= e.tCenter ? `${fmt(e.tCenter - e.tBrake)} 秒前` : `通過の ${fmt(e.tBrake - e.tCenter)} 秒後`}（救急車まで ${fmt(e.distAtBrake, 0)} m）`,
     tone: e.tBrake === null ? 'bad' : undefined,
   });
   if (e.tBrake !== null && e.tDetect !== null) rows.push({ label: '聞こえ始めからブレーキまで', value: `${fmt(e.tBrake - e.tDetect)} 秒` });
