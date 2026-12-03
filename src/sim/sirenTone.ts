@@ -30,3 +30,15 @@ export function synthesizeSiren(style: ToneStyle, sampleRate: number, seconds: n
   }
   return data;
 }
+
+/** Shared conservative digital RMS for source-only comparisons, not ear SPL. */
+export function clipStats(data: Float32Array) {
+  let square=0, peak=0;
+  for(const x of data) { square+=x*x; peak=Math.max(peak,Math.abs(x)); }
+  return {rms:Math.sqrt(square/Math.max(1,data.length)),peak};
+}
+export function matchedPreview(clips: Float32Array[]) {
+  const stats=clips.map(clipStats);
+  const target=Math.min(10**(-30/20),...stats.map(s=>s.peak>0?10**(-12/20)*s.rms/s.peak:Infinity));
+  return clips.map((clip,i)=>Float32Array.from(clip,x=>stats[i].rms>1e-8?x*target/stats[i].rms:0));
+}

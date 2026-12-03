@@ -5,9 +5,11 @@ import { TopDownScene } from './render/topdown';
 import { generateCourse, type Course } from './sim/course';
 import { Run, type RunLog } from './sim/run';
 import { randomSeed } from './sim/rng';
-import { computePath } from './sim/acoustics';
+import { computePath, transmissionLoss } from './sim/acoustics';
+import { noiseLevels, totalNoise } from './sim/noise';
+import { referencePanel, stopReferencePreview } from './ui/reference';
 import * as A from './sim/assumptions';
-import { DEFAULT_SETTINGS, DIRECTION_LABEL, normalizeSettings, type Settings } from './sim/types';
+import { DEFAULT_SETTINGS, ACOUSTIC_PRESETS, DIRECTION_LABEL, normalizeSettings, type Settings } from './sim/types';
 import { drawGraph, drawMap, eventSummary, explain } from './ui/results';
 import { toCsv } from './ui/export';
 
@@ -31,8 +33,8 @@ window.addEventListener('error', (e) => showError(e.error ?? e.message));
 window.addEventListener('unhandledrejection', (e) => showError(e.reason));
 let engine: AudioEngine | null = null;
 // 0dB で「90dB SPL = 振幅1」。車内の普通の音はリミッターに当たらない。v2 から基準を変えたのでキーも変更
-const savedVolume = Number(localStorage.getItem('sirensim.volume.v2') ?? '0');
-let volumeDb = Number.isFinite(savedVolume) ? Math.max(-12,Math.min(24,savedVolume)) : 0;
+const savedVolume = Number(localStorage.getItem('sirensim.volume.v3') ?? '-6');
+let volumeDb = Number.isFinite(savedVolume) ? Math.max(-24,Math.min(18,savedVolume)) : -6;
 let settings: Settings = loadSettings();
 let lastLog: RunLog | null = null;
 let lastCourse: Course | null = null;
@@ -100,8 +102,36 @@ function row(label: string, ctl: HTMLElement) {
   r.append(c); return r;
 }
 
+function acousticControls(st:Settings, onPreset:()=>void, compact=false) {
+  const box=el('div');
+  const rowSlider=(label:string,key:'sirenLevelDb'|'drivingNoiseDb'|'insulationDb'|'insulationSlope',lo:number,hi:number,unit:string)=>{
+    const ctl=slider(lo,hi,1,()=>st[key],v=>{st[key]=v;refresh();},unit);box.append(row(label,ctl));
+  };
+  const info=el('p',{class:'note'});
+  const refresh=()=>{
+    const car=A.CAR_MODELS.find(c=>c.id===st.carId)??A.CAR_MODELS[1];
+    const n=totalNoise(noiseLevels(st.ownSpeedKmh,0,car,st));
+    const ca={car,window:st.window,insulationDb:st.insulationDb,insulationSlope:st.insulationSlope};
+    info.textContent='モデルの車内騒音 '+n.toFixed(1)+' dB(A)（巡航時）／正面からの遮音 770Hz '+transmissionLoss(770,0,ca).toFixed(1)+'・960Hz '+transmissionLoss(960,0,ca).toFixed(1)+' dB。';
+  };
+  const presets=el('div',{class:'actions'});
+  for(const [key,label] of [['standard','新初期値'],['legacy','旧条件'],['quiet','静かな車内']] as const){
+    const b=el('button',{class:'btn small',type:'button'},label);b.onclick=()=>{Object.assign(st,ACOUSTIC_PRESETS[key]);onPreset();};presets.append(b);
+  }
+  if(!compact)box.append(presets);
+  rowSlider('サイレン音圧（20m）','sirenLevelDb',90,110,'dB SPL');
+  rowSlider('走行騒音の補正','drivingNoiseDb',-20,10,'dB');
+  rowSlider('遮音の補正（1kHz）','insulationDb',-15,10,'dB');
+  rowSlider('遮音の周波数傾斜','insulationSlope',0,12,'dB/oct');
+  box.append(row('音色',seg([['modulated','新・トレモロ'],['classic','旧合成音']],()=>st.toneStyle,v=>{st.toneStyle=v;refresh();})));
+  box.append(info);refresh();
+  if(!compact)box.append(el('p',{class:'note'},'音圧・補正値は仮定の比較条件です。新初期値は100dB・走行騒音−5dB、旧条件は90dB・補正なし。音楽・エアコン・雨のレベルは走行騒音補正の対象外。車内騒音値は各車種の測定値ではありません。'));
+  // Controls for speed/car/window live elsewhere; refresh when any setting changes.
+  box.addEventListener('pointerenter',refresh);box.addEventListener('focusin',refresh);
+  return box;
+}
 function showSettings() {
-  stopLoop();
+  stopVolumeTest(); stopReferencePreview(); stopLoop();
   app.innerHTML = '';
   const page = el('div', { class: 'page start' });
   page.append(el('h1', {}, '救急車サイレン聴取シミュレーター'));
@@ -112,10 +142,11 @@ function showSettings() {
   const main = el('div', { class: 'card quick' });
   main.append(row('車種', select(A.CAR_MODELS.map((c) => [c.id, c.label] as [string, string]), () => settings.carId, (v) => (settings.carId = v))));
   main.append(row('運転席の窓', seg([['closed', '全閉'], ['half', '半開'], ['open', '全開']], () => settings.window, (v) => (settings.window = v))));
+  main.append(el('p',{class:'note'},'音響初期値：サイレン '+settings.sirenLevelDb+' dB／走行騒音補正 '+settings.drivingNoiseDb+' dB。詳細設定から旧条件に戻せます。'));
   page.append(main);
 
   const go = el('button', { class: 'btn primary big', type: 'button' }, '走行開始');
-  go.onclick = () => { startDrive(null).catch(showError); };
+  go.onclick = () => {go.setAttribute('disabled','');startDrive(null).catch(err=>{go.removeAttribute('disabled');showError(err);});};
   page.append(go);
 
   // それ以外は詳細設定にまとめる（閉じた状態）
@@ -143,11 +174,15 @@ function showSettings() {
   c2.append(row('遭遇タイミング', seg([[false, '固定（通常）'], [true, '位置に追従（比較用）']], () => settings.alignEvents, (v) => (settings.alignEvents = v))));
 
   const c3 = el('div', { class: 'card' }); c3.append(el('h2', {}, '音量と再現'));
-  const vol = slider(-12, 24, 1, () => volumeDb, (v) => { volumeDb = v; localStorage.setItem('sirensim.volume.v2', String(v)); engine?.setVolumeDb(v); }, 'dB');
+  const vol = slider(-24, 18, 1, () => volumeDb, (v) => { volumeDb = v; localStorage.setItem('sirensim.volume.v3', String(v)); engine?.setVolumeDb(v); }, 'dB');
   c3.append(row('再生音量', vol));
+  let testDistance=60, testMode:'both'|'siren'|'noise'='both';
+  c3.append(row('試聴する距離',select([[20,'20m'],[60,'60m'],[100,'100m']],()=>testDistance,v=>{testDistance=v;})));
+  c3.append(row('試聴する音',seg([['both','両方'],['siren','サイレンのみ'],['noise','騒音のみ']],()=>testMode,v=>{testMode=v;})));
   const test = el('button', { class: 'btn small', type: 'button' }, '音量テスト（4秒）');
-  test.onclick = () => volumeTest();
-  c3.append(row('', test));
+  const testInfo=el('p',{class:'note'});
+  test.onclick = () => {volumeTest(testDistance,testMode,testInfo).catch(showError);};
+  c3.append(row('',test),testInfo);
   c3.append(el('p', { class: 'note' }, '圧縮がない範囲では音の比を保ちます。端末音量は低めから調整してください。圧縮表示はデジタル信号の目安で、耳元の音圧や安全性を保証しません。'));
   const seedIn = el('input', { type: 'number', value: String(settings.seed) }) as HTMLInputElement;
   seedIn.onchange = () => { settings.seed = normalizeSettings({seed:Number(seedIn.value)},settings).seed; seedIn.value = String(settings.seed); saveSettings(); };
@@ -163,7 +198,9 @@ function showSettings() {
   reset.onclick = () => { settings = { ...DEFAULT_SETTINGS, seed: settings.seed, carId: settings.carId, window: settings.window }; saveSettings(); showSettings(); };
   c3.append(row('', reset));
 
-  g.append(c1, c2, c3);
+  const c4=el('div',{class:'card'});c4.append(el('h2',{},'音響モデル（比較用）'),acousticControls(settings,()=>{saveSettings();showSettings();const d=app.querySelector('details.more') as HTMLDetailsElement|null;if(d)d.open=true;}));
+  c4.append(referencePanel(stopVolumeTest));
+  g.append(c1, c2, c4, c3);
   more.append(g);
   more.append(assumptionsBlock());
   page.append(more);
@@ -189,6 +226,10 @@ function changedAdvanced(): string[] {
   if (st.intersections !== d.intersections) out.push(`交差点${st.intersections}`);
   if (st.mixEmpty !== d.mixEmpty) out.push('空交差点の混合なし');
   if (st.alignEvents) out.push('遭遇位置追従');
+  if(st.sirenLevelDb!==d.sirenLevelDb)out.push('サイレン'+st.sirenLevelDb+'dB');
+  if(st.drivingNoiseDb!==d.drivingNoiseDb)out.push('走行騒音'+st.drivingNoiseDb+'dB');
+  if(st.insulationDb!==d.insulationDb||st.insulationSlope!==d.insulationSlope)out.push('遮音変更');
+  if(st.toneStyle!==d.toneStyle)out.push('旧音色');
   return out.filter(Boolean);
 }
 
@@ -217,25 +258,42 @@ function assumptionsBlock() {
 }
 
 // ---------- 音量テスト ----------
-async function ensureEngine(surface = settings.surface) {
+let engineStarting:Promise<void>|null=null;
+async function ensureEngine(st = settings) {
   if (!engine) engine = new AudioEngine();
-  await engine.start(surface);
+  if(engineStarting)await engineStarting;
+  engineStarting=engine.start(st.surface);
+  try{await engineStarting;}finally{engineStarting=null;}
+  engine.setToneStyle(st.toneStyle);
   engine.setVolumeDb(volumeDb);
   return engine;
 }
 let volumeTestTimer: ReturnType<typeof setInterval> | null = null;
 function stopVolumeTest() { if (volumeTestTimer !== null) { clearInterval(volumeTestTimer); volumeTestTimer = null; engine?.silence(); } }
-async function volumeTest() {
-  stopVolumeTest();
-  const eng = await ensureEngine();
-  const run = new Run(generateCourse(settings), settings, eng.fractions);
-  const n = run.noise();
-  eng.updateNoise(n, settings.surface, run.car.cylinders, settings.music !== 'off');
-  eng.setMotorSpeed(settings.ownSpeedKmh);
-  const path = computePath({ x: 1.6, y: 60, hx: 0, hy: -1 }, { x: -1.3, y: 0, hx: 0, hy: 1 }, [], { car: run.car, window: settings.window });
-  let k = 0;
-  volumeTestTimer = setInterval(() => { eng.updateSiren(path, 0.1); if (++k > 40) stopVolumeTest(); }, 100);
-  toast('車内の音と、60m前方のサイレン（見通しあり）を再生しています');
+let previewGeneration=0;
+async function volumeTest(distance:number,mode:'both'|'siren'|'noise',info:HTMLElement) {
+  stopVolumeTest();stopReferencePreview();
+  const generation=++previewGeneration, st={...settings};
+  const eng=await ensureEngine(st);
+  if(generation!==previewGeneration||!info.isConnected)return;
+  eng.silence();
+  const run=new Run(generateCourse(st),st,eng.fractions);
+  const n=run.noise();
+  if(mode!=='siren'){eng.updateNoise(n,st.surface,run.car.cylinders,st.music!=='off');eng.setMotorSpeed(st.ownSpeedKmh);}
+  // The distance is measured from the front speakers to the listener in plan view.
+  const path=computePath({x:run.listener.x,y:distance+A.SIREN.speakerForwardOffset.value,hx:0,hy:-1},
+    run.listener,[],run.carAcoustics,st.sirenLevelDb);
+  const stamp=performance.now();
+  const description='正面・見通しあり '+distance+'m：計算上の車内サイレン '+path.inHigh.toFixed(1)+' / '+path.inLow.toFixed(1)+' dB SPL、車内騒音 '+totalNoise(n).toFixed(1)+' dB(A)。';
+  info.textContent=description;
+  if(mode!=='noise')eng.updateSiren(path,.1);
+  volumeTestTimer=setInterval(()=>{
+    const elapsed=(performance.now()-stamp)/1000;
+    if(elapsed>=4||document.hidden||!info.isConnected){stopVolumeTest();return;}
+    if(mode!=='noise')eng.updateSiren(path,.1,elapsed);
+    const m=eng.measurePlayback(960);
+    info.textContent=description+' 再生信号の圧縮 '+m.limiterReduction.toFixed(1)+' dB（耳元の実測値ではありません）。';
+  },100);
 }
 
 // ---------- 走行 ----------
@@ -243,9 +301,9 @@ let raf = 0;
 function stopLoop() { cancelAnimationFrame(raf); raf = 0; }
 
 async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
-  stopVolumeTest();
-  const st = replaySettings ?? settings;
-  const eng = await ensureEngine(st.surface);
+  stopVolumeTest();stopReferencePreview();++previewGeneration;
+  const st = {...(replaySettings ?? settings)};
+  const eng = await ensureEngine(st);
   const course = replayOf && lastCourse ? lastCourse : generateCourse(st);
   const run = new Run(course, st, eng.fractions, replayOf);
   app.innerHTML = '';
@@ -351,7 +409,7 @@ async function startDrive(replayOf: RunLog | null, replaySettings?: Settings) {
     if (run.finished) {
       const log = run.log();
       log.audioDiagnostics = audioDiagnostics;
-      log.metadata = structuredClone({ modelVersion:'acoustic-validity-v2', buildSha:(import.meta as ImportMeta & {env?:Record<string,string>}).env?.VITE_BUILD_SHA ?? 'unknown', sampleRate:eng.ctx.sampleRate, volumeDb, timingGaps, fixedStepSeconds:step, calibration:eng.calibration,
+      log.metadata = structuredClone({ modelVersion:'acoustic-profiles-v3', buildSha:(import.meta as ImportMeta & {env?:Record<string,string>}).env?.VITE_BUILD_SHA ?? 'unknown', sampleRate:eng.ctx.sampleRate, volumeDb, timingGaps, fixedStepSeconds:step, calibration:eng.calibration,
         assumptions:{siren:A.SIREN,ground:A.GROUND,facade:A.FACADE,diffraction:A.DIFFRACTION,listener:A.LISTENER,window:A.WINDOW,cars:A.CAR_MODELS,noise:A.NOISE,hearing:A.HEARING,driving:A.DRIVING,ambulance:A.AMBULANCE}, course:{...course,intersections:course.intersections.map(i=>({...i,event:i.event?{...i.event,table:{...i.event.table,s:Array.from(i.event.table.s)}}:null}))}, bandFractions:run.fractions, audioLevelUnits:'relative digital RMS before master (not physical SPL)' });
       cleanup();
       if (replayOf) { compareLog = log; showResults(lastLog!, course, compareLog); }
@@ -372,10 +430,10 @@ function showResults(log: RunLog, course: Course, compare: RunLog | null) {
   page.append(el('h1', {}, '走行結果'));
   const winLabel = { closed: '全閉', half: '半開', open: '全開' }[st.window];
   page.append(el('p', { class: 'lead' }, `${car.label}・${st.ownSpeedKmh} km/h・窓${winLabel}・音楽${{ off: 'OFF', low: '小', mid: '中', high: '大' }[st.music]}`
-    + `・道の番号 ${st.seed}。救急車が来たのは ${log.events.length} か所、救急車が鳴っていないときのブレーキは ${log.falseBrakes} 回でした（理由は判定していません）。`));
+    + `・サイレン ${st.sirenLevelDb} dB・走行騒音補正 ${st.drivingNoiseDb} dB・遮音補正 ${st.insulationDb} dB・${st.toneStyle==='classic'?'旧音色':'新音色'}・道の番号 ${st.seed}。救急車が来たのは ${log.events.length} か所、救急車が鳴っていないときのブレーキは ${log.falseBrakes} 回でした（理由は判定していません）。`));
   if (compare) {
     const cs = compare.settings; const cc = A.CAR_MODELS.find((c) => c.id === cs.carId)!;
-    page.append(el('p', { class: 'note' }, `色付きの点線は同じ走行を「${cc.label}・窓${{ closed: '全閉', half: '半開', open: '全開' }[cs.window]}・音楽${{ off: 'OFF', low: '小', mid: '中', high: '大' }[cs.music]}・エアコン${{ off: 'OFF', low: '弱', mid: '中', high: '強' }[cs.ac]}」で聞いたときのサイレンと検知目安です。`));
+    page.append(el('p', { class: 'note' }, `色付きの点線は同じ走行を「${cc.label}・窓${{ closed: '全閉', half: '半開', open: '全開' }[cs.window]}・音楽${{ off: 'OFF', low: '小', mid: '中', high: '大' }[cs.music]}・エアコン${{ off: 'OFF', low: '弱', mid: '中', high: '強' }[cs.ac]}・音圧 ${cs.sirenLevelDb} dB・走行騒音補正 ${cs.drivingNoiseDb} dB・遮音補正 ${cs.insulationDb} dB・${cs.toneStyle==='classic'?'旧音色':'新音色'}」で聞いたときのサイレンと検知目安です。`));
   }
   if (log.events.length === 0) page.append(el('p', {}, '途中で中止したため、救急車の記録がありません。'));
 
@@ -459,11 +517,13 @@ function compareDialog(log: RunLog) {
   ov.style.position = 'fixed'; ov.style.zIndex = '40';
   const card = el('div', { class: 'card' }); card.style.color = 'var(--text)'; card.style.textAlign = 'left'; card.style.maxWidth = '520px'; card.style.width = '100%';
   card.append(el('h2', {}, '同じ走行を別の条件で聴く'));
-  card.append(el('p', { class: 'note' }, '車の動きとブレーキは今の走行のまま固定し、車内の条件だけを変えて再生します。'));
+  card.style.maxHeight='90dvh';card.style.overflowY='auto';
+  card.append(el('p', { class: 'note' }, '車の動きとブレーキは今の走行のまま固定し、車内・サイレンの条件を変えて再生します。'));
   card.append(row('車種', select(A.CAR_MODELS.map((c) => [c.id, c.label] as [string, string]), () => st.carId, (v) => (st.carId = v))));
   card.append(row('運転席の窓', seg([['closed', '全閉'], ['half', '半開'], ['open', '全開']], () => st.window, (v) => (st.window = v))));
   card.append(row('音楽', seg([['off', 'OFF'], ['low', '小'], ['mid', '中'], ['high', '大']], () => st.music, (v) => (st.music = v))));
   card.append(row('エアコン', seg([['off', 'OFF'], ['low', '弱'], ['mid', '中'], ['high', '強']], () => st.ac, (v) => (st.ac = v))));
+  const extra=el('details');extra.append(el('summary',{},'音圧・騒音・遮音・音色'),acousticControls(st,()=>{},true));card.append(extra);
   const act = el('div', { class: 'actions' });
   const go = el('button', { class: 'btn primary', type: 'button' }, '再生する');
   go.onclick = () => { ov.remove(); startDrive(log, st); };
