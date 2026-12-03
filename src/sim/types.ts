@@ -4,7 +4,20 @@ export type WindowState = 'closed' | 'half' | 'open';
 export type Surface = 'normal' | 'rough' | 'wet';
 export type Level = 'off' | 'low' | 'mid' | 'high';
 
-export interface Settings {
+export type ToneStyle = 'classic' | 'modulated';
+export interface AcousticSettings {
+  sirenLevelDb: number;       // modeled active-tone SPL at 20 m, 1.5 m height
+  drivingNoiseDb: number;     // relative correction to road/wind/engine/motor only
+  insulationDb: number;       // correction to nominal closed-window TL at 1 kHz
+  insulationSlope: number;    // dB/octave
+  toneStyle: ToneStyle;
+}
+export const ACOUSTIC_PRESETS = {
+  standard: {sirenLevelDb:100,drivingNoiseDb:-5,insulationDb:0,insulationSlope:6,toneStyle:'modulated'},
+  legacy: {sirenLevelDb:90,drivingNoiseDb:0,insulationDb:0,insulationSlope:6,toneStyle:'classic'},
+  quiet: {sirenLevelDb:100,drivingNoiseDb:-15,insulationDb:0,insulationSlope:6,toneStyle:'modulated'},
+} satisfies Record<string, AcousticSettings>;
+export interface Settings extends AcousticSettings {
   seed: number;
   carId: string;
   ownSpeedKmh: number;
@@ -23,6 +36,7 @@ export interface Settings {
 }
 
 export const DEFAULT_SETTINGS: Settings = {
+  ...ACOUSTIC_PRESETS.standard,
   seed: 12345,
   carId: 'sedan',
   ownSpeedKmh: 40,
@@ -70,5 +84,10 @@ export function normalizeSettings(input: unknown, fallback: Settings = DEFAULT_S
     intersections: choice(x.intersections, [5,8,12], fallback.intersections),
     mixEmpty: bool(x.mixEmpty, fallback.mixEmpty),
     alignEvents: bool(x.alignEvents, fallback.alignEvents),
+    sirenLevelDb: num(x.sirenLevelDb, fallback.sirenLevelDb, 90, 110),
+    drivingNoiseDb: num(x.drivingNoiseDb, fallback.drivingNoiseDb, -20, 10),
+    insulationDb: num(x.insulationDb, fallback.insulationDb, -15, 10),
+    insulationSlope: num(x.insulationSlope, fallback.insulationSlope, 0, 12),
+    toneStyle: choice(x.toneStyle, ['classic','modulated'] as const, fallback.toneStyle),
   };
 }

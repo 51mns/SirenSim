@@ -51,7 +51,9 @@ export function noiseLevels(vKmh: number, accel: number, car: CarModel, st: Sett
   const ac = st.ac === 'off' ? OFF : NOISE.ac[st.ac];
   const music = st.music === 'off' ? OFF : NOISE.music[st.music];
   const rain = st.rain ? NOISE.rainOnRoof.value + (st.window === 'closed' ? 0 : 6) : OFF;
-  return { road, wind, engine, motor, ac, music, rain, rpm, engineOn, speedFade: fade,
+  // Leave music, AC and rain alone; driving noise correction is a separate physical input.
+  const corrected = (db: number) => db <= -150 ? OFF : db + st.drivingNoiseDb;
+  return { road:corrected(road), wind:corrected(wind), engine:corrected(engine), motor:corrected(motor), ac, music, rain, rpm, engineOn, speedFade: fade,
     engineFrequency: rpm / 60 * car.cylinders / 2, motorFrequency: 200 + v * 30 };
 }
 

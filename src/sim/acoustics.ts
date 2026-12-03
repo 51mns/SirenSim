@@ -109,12 +109,12 @@ export function radiationGain(src: Pose, target: P2, targetZ: number, f: number,
 }
 
 /** 建物のない場所での、点 target（高さ z）の音圧 [dB SPL]。ground=false で地面反射なし */
-export function openFieldLevel(src: Pose, target: P2, z: number, f: number, ground = true) {
+export function openFieldLevel(src: Pose, target: P2, z: number, f: number, ground = true, refLevelDb = SIREN.refLevel.value) {
   const { center } = speakerPositions(src);
   const zs = SIREN.speakerHeight.value, rRef = SIREN.refDistance.value;
   const r = Math.hypot(target.x - center.x, target.y - center.y, z - zs);
   const L0 = ground ? sourceLevel(f) : sourceLevelFree(f);
-  return L0 - 20 * Math.log10(r / rRef) + 20 * Math.log10(Math.max(radiationGain(src, target, z, f, ground), 1e-9))
+  return L0 + (refLevelDb - SIREN.refLevel.value) - 20 * Math.log10(r / rRef) + 20 * Math.log10(Math.max(radiationGain(src, target, z, f, ground), 1e-9))
     - (airAbsorption(f, r) - airAbsorption(f, rRef));
 }
 /** 地面がない場合の音源の強さ（比較用） */
@@ -192,25 +192,25 @@ function roofDelta(a: P2, b: P2, za: number, zb: number, bd: Building) {
   return Math.hypot(d1, H - za) + Math.hypot(d2, H - zb) - Math.hypot(L, zb - za);
 }
 
-export interface CarAcoustics { car: CarModel; window: WindowState }
+export interface CarAcoustics { car: CarModel; window: WindowState; insulationDb?: number; insulationSlope?: number }
 
 /** 車体の遮音量 [dB]。質量則で周波数依存、窓が開いていれば窓側（右）からの音がよく入る */
 export function transmissionLoss(f: number, azimuth: number, ca: CarAcoustics): number {
   const w = WINDOW[ca.window];
-  let tl = ca.car.tl1k + 6 * Math.log2(f / 1000);
+  let tl = ca.car.tl1k + (ca.insulationDb ?? 0) + (ca.insulationSlope ?? 6) * Math.log2(f / 1000);
   if (ca.window !== 'closed') {
     tl += w.tlDelta;
     tl += WINDOW.farSidePenalty.value * (1 - Math.sin(azimuth)) / 2;
     tl = Math.max(WINDOW.minTl.value, tl);
   }
-  return tl;
+  return Math.max(0, tl);
 }
 
 /**
  * 救急車から運転席の耳までの音響計算。
  * 直接音（見通しあり）、建物の角を回り込む回折音、屋根を越える回折音を求め、エネルギーで合成する。
  */
-export function computePath(src: Pose, lst: Pose, buildings: Building[], ca: CarAcoustics): PathResult {
+export function computePath(src: Pose, lst: Pose, buildings: Building[], ca: CarAcoustics, refLevelDb = SIREN.refLevel.value): PathResult {
   const zs = SIREN.speakerHeight.value, zl = LISTENER.earHeight.value;
   const fH = SIREN.freqHigh.value, fL = SIREN.freqLow.value;
   const rRef = SIREN.refDistance.value;
@@ -229,8 +229,8 @@ export function computePath(src: Pose, lst: Pose, buildings: Building[], ca: Car
     const dx = toward.x - S.x, dy = toward.y - S.y, d = Math.hypot(dx, dy) || 1;
     const rh = Math.sqrt(Math.max(r * r - (towardZ - zs) ** 2, 0.01));
     const virt = { x: S.x + (dx / d) * rh, y: S.y + (dy / d) * rh };
-    return sourceLevel(f) - 20 * LOG10(r / rRef) + dB(radiationGain(src, virt, towardZ, f))
-      - (airAbsorption(f, r) - airAbsorption(f, rRef)); // 基準の 90dB は20m地点の実測値なので、空気吸収も20mとの差だけ引く
+    return sourceLevel(f) + (refLevelDb - SIREN.refLevel.value) - 20 * LOG10(r / rRef) + dB(radiationGain(src, virt, towardZ, f))
+      - (airAbsorption(f, r) - airAbsorption(f, rRef)); // 設定した20m基準との差だけ空気吸収を引く
   };
 
   let kind: PathKind = 'direct';
