@@ -1,7 +1,7 @@
 /**
  * 騒音の波形をあらかじめ生成する（純粋なJS、Web Audioに依存しない）。
- * 生成した波形の RMS を 1 に揃え、A特性で聞いた大きさと、臨界帯域（865Hz中心、1ERB）に入る割合を
- * FFT で実測しておく。車内騒音のレベル（NOISE の値）は dB(A) として扱い、この実測値で再生音量と
+ * 生成した波形の RMS を 1 に揃え、A特性と周波数別の聴覚帯域へのエネルギー比を
+ * FFT で求めておく。車内騒音のレベル（NOISE の値）は dB(A) として扱い、この実測値で再生音量と
  * マスキングの計算をそろえる。
  */
 import { makeRng } from './rng';
@@ -12,6 +12,7 @@ export interface NoiseBuffer {
   aRelDb: number;
   /** 臨界帯域（865Hz, 1ERB）のエネルギー − A特性レベル [dB]。dB(A) で与えた騒音から帯域レベルを出すのに使う */
   bandFractionDb: number;
+  bands: number[]; // unweighted auditory-band power relative to A-weighted power
 }
 
 /** A特性の重み [dB]（IEC 61672） */
@@ -21,7 +22,19 @@ export function aWeightDb(f: number) {
   return 20 * Math.log10(r) + 2.0;
 }
 export const BAND_CENTER = 865;
-export const BAND_ERB = 24.7 * (4.37 * (BAND_CENTER / 1000) + 1);
+export const erb = (f: number) => 24.7 * (4.37 * f / 1000 + 1);
+export const BAND_ERB = erb(BAND_CENTER); // legacy analysis, retained for old tests
+// Approximate fourth-order gammatone power response (one ERB), sampled on a frequency grid.
+// Wide enough for Doppler shifts at the supported road speeds.
+export const BAND_CENTERS = Array.from({ length: 25 }, (_, i) => 640 + i * 20);
+export function auditoryPower(f: number, center: number) {
+  return (1 + ((f - center) / (1.019 * erb(center))) ** 2) ** -4;
+}
+export function profileAt(profile: number[], center: number) {
+  const x = Math.max(0, Math.min(BAND_CENTERS.length - 1, (center - BAND_CENTERS[0]) / 20));
+  const i = Math.floor(x), j = Math.min(i + 1, profile.length - 1), u = x - i;
+  return 10 * Math.log10(Math.max(1e-30, (1-u) * 10 ** (profile[i] / 10) + u * 10 ** (profile[j] / 10)));
+}
 
 function fft(re: Float64Array, im: Float64Array) {
   const n = re.length;
@@ -43,22 +56,25 @@ function fft(re: Float64Array, im: Float64Array) {
 }
 
 /** 波形を FFT して、RMS・A特性レベル・臨界帯域レベルを求める（すべて重みなし RMS=1 に対する dB） */
-export function analyze(d: Float32Array, sr: number, start = 0) {
+export function analyze(d: Float32Array, sr: number, start = 0, centers = BAND_CENTERS) {
   let N = 1; while (N * 2 <= d.length - start && N < 1 << 17) N *= 2;
   const re = new Float64Array(N), im = new Float64Array(N);
   let ms = 0;
   for (let i = 0; i < N; i++) { const v = d[start + i]; ms += v * v; re[i] = v * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N)); }
   fft(re, im);
   let tot = 0, ta = 0, band = 0;
+  const bands = centers.map(() => 0);
   for (let i = 1; i < N / 2; i++) {
     const f = (i * sr) / N, p = re[i] * re[i] + im[i] * im[i];
     tot += p; ta += p * 10 ** (aWeightDb(f) / 10);
     if (Math.abs(f - BAND_CENTER) < BAND_ERB / 2) band += p;
+    for (let j = 0; j < bands.length; j++) bands[j] += p * auditoryPower(f, centers[j]);
   }
   const rmsDb = 10 * Math.log10(ms / N || 1e-30);
   const aRelDb = 10 * Math.log10((ta || 1e-30) / (tot || 1e-30));
   const bandRelDb = 10 * Math.log10((band || 1e-30) / (tot || 1e-30));
-  return { rmsDb, aRelDb, bandRelDb, bandFractionDb: bandRelDb - aRelDb };
+  return { rmsDb, aRelDb, bandRelDb, bandFractionDb: bandRelDb - aRelDb,
+    bands: bands.map(p => 10 * Math.log10(Math.max(1e-30, p / (ta || 1e-30)))) };
 }
 
 /** 2次のバイクアッド（RBJ）。type: lp | hp | bp */
@@ -97,7 +113,7 @@ function loopify(d: Float32Array, sr: number) {
 export type NoiseKind = 'road' | 'roadRough' | 'wind' | 'ac' | 'rain';
 
 export function makeNoise(kind: NoiseKind, sr: number, seconds = 4, seed = 7): NoiseBuffer {
-  const rng = makeRng(seed + kind.length * 101);
+  const rng = makeRng(seed + ({road:4,roadRough:9,wind:11,ac:2,rain:13}[kind]) * 101);
   const n = Math.floor(sr * seconds);
   const d = new Float32Array(n);
   // ピンクノイズ（Paul Kellet）
@@ -128,5 +144,5 @@ export function makeNoise(kind: NoiseKind, sr: number, seconds = 4, seed = 7): N
   const looped = loopify(d, sr);
   normalize(looped);
   const an = analyze(looped, sr);
-  return { data: looped, aRelDb: an.aRelDb, bandFractionDb: an.bandFractionDb };
+  return { data: looped, aRelDb: an.aRelDb, bandFractionDb: an.bandFractionDb, bands: an.bands };
 }

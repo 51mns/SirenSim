@@ -1,11 +1,13 @@
 import { radiationGain, diffractionLoss, computePath, segmentThroughRect, airAbsorption, transmissionLoss, openFieldLevel } from '../src/sim/acoustics';
 import { faddeeva, sphericalQ, delanyBazley, div, c as cplx, abs as cabs } from '../src/sim/ground';
 import { CAR_MODELS } from '../src/sim/assumptions';
-import { generateCourse } from '../src/sim/course';
-import { DEFAULT_SETTINGS } from '../src/sim/types';
+import { generateCourse, ambulancePose } from '../src/sim/course';
+import { DEFAULT_SETTINGS, normalizeSettings } from '../src/sim/types';
 import { Run } from '../src/sim/run';
-import { DEFAULT_FRACTIONS, noiseLevels, totalNoise } from '../src/sim/noise';
-import { makeNoise, analyze } from '../src/sim/spectra';
+import { DEFAULT_FRACTIONS, bandNoise, noiseLevels, totalNoise } from '../src/sim/noise';
+import { makeNoise, analyze, profileAt } from '../src/sim/spectra';
+
+import { receivedTone, dopplerFrequency, estimateHearing, sustainedDetection } from '../src/sim/hearing';
 
 let failed = 0;
 const ok = (cond: boolean, msg: string) => { console.log(`${cond ? 'ok  ' : 'FAIL'} ${msg}`); if (!cond) failed++; };
@@ -180,4 +182,52 @@ for (const c of CAR_MODELS) {
   ok(Math.abs(rd.bandFractionDb - DEFAULT_FRACTIONS.road) < 1, `既定値 ${DEFAULT_FRACTIONS.road} と測定値が一致`);
 }
 
+// 10. Regression: independent auditory filters and actual emitted tone / propagation.
+{
+  const sr = 44100, n = 1 << 14;
+  for (const f of [770,960]) {
+    const tone = Float32Array.from({length:n},(_,i)=>Math.SQRT2*Math.sin(2*Math.PI*f*i/sr));
+    const an = analyze(tone,sr);
+    ok(profileAt(an.bands,f)-profileAt(an.bands,f===770?960:770)>15, `masking at ${f} Hz is frequency-specific`);
+  }
+  ok(receivedTone(0.9,343)===null && receivedTone(1.1,343)==='high' && receivedTone(1.8,343)==='low','propagation and alternating tone');
+  ok(dopplerFrequency(960,90,100,1)>960 && dopplerFrequency(770,110,100,1)<770,'Doppler follows approach and retreat');
+  ok(sustainedDetection([{t:0,snr:0},{t:.03,snr:0},{t:.06,snr:-10}],-4,.2)===null,'isolated threshold crossing does not count');
+  ok(sustainedDetection(Array.from({length:8},(_,i)=>({t:i/30,snr:0})),-4,.2)!==null,'continuous evidence counts');
+  const ev=CAR_MODELS.find(c=>c.id==='ev')!;
+  const n0=noiseLevels(0,0,ev,DEFAULT_SETTINGS);
+  ok(Number.isFinite(bandNoise(n0,DEFAULT_FRACTIONS,960)),'quiet cabin has finite hearing floor');
+  const h=estimateHearing(p20,0,n0,DEFAULT_FRACTIONS);
+  ok(h.siren===-Infinity && h.snr===-Infinity,'no modeled siren before arrival');
+  const hl=estimateHearing(p20,.8,n0,DEFAULT_FRACTIONS);
+  ok(hl.high===-Infinity && Number.isFinite(hl.low),'inactive high tone cannot cause detection');
+  const evNoise=noiseLevels((960-200)/30,0,ev,DEFAULT_SETTINGS);
+  ok(bandNoise({...evNoise,road:-200,wind:-200},DEFAULT_FRACTIONS,960)>bandNoise({...evNoise,road:-200,wind:-200},DEFAULT_FRACTIONS,770)+10,'motor tone masks corresponding band');
+  ok(Math.abs(canRenderEnergy(p20)-p20.inHigh)<1e-8,'renderer main plus strongest energy equals model');
+}
+function canRenderEnergy(p: ReturnType<typeof computePath>) {
+  return 10*Math.log10(10**(p.renderMainInHigh/10)+(p.reflections[0]?10**(p.reflections[0].inHigh/10):0));
+}
+// 11. Invalid URL/storage values are rejected; zero speed is not allowed.
+{
+  const s=normalizeSettings({ownSpeedKmh:0,ambulanceSpeedKmh:999,window:'invalid',seed:Infinity,carId:'bad',lanesMode:0});
+  ok(s.ownSpeedKmh===20 && s.ambulanceSpeedKmh===80 && s.window==='closed' && s.seed===DEFAULT_SETTINGS.seed && s.carId==='sedan' && s.lanesMode==='mixed','settings validation');
+}
+// 12. Same-speed rear ambulance must not be called an overtake.
+{
+  const st={...DEFAULT_SETTINGS,direction:'behind' as const,envMode:'none' as const,mixEmpty:false,ownSpeedKmh:40,ambulanceSpeedKmh:40};
+  const course=generateCourse(st);
+  const inter=course.intersections.find(i=>i.event)!;
+  ok(ambulancePose(inter,inter.event!,inter.event!.tStart,course).y <= st.ownSpeedKmh/3.6*inter.event!.tStart-19.99,'rear vehicle starts behind');
+  const r=new Run(course,st,DEFAULT_FRACTIONS);
+  while(!r.finished)r.step(1/60,0);
+  ok(r.log().events.length>0 && r.log().events.every(e=>!e.passOccurred && e.speedAtPass===null),'no false overtaking at equal speed');
+}
+{
+  const st={...DEFAULT_SETTINGS,alignEvents:true,envMode:'none' as const,direction:'right' as const};
+  const c=generateCourse(st), ev=c.intersections.find(i=>i.event)!.event!, t0=ev.tStart;
+  const r=new Run(c,st,DEFAULT_FRACTIONS);
+  for(let i=0;i<60;i++)r.step(1/60,1);
+  ok(ev.tStart>t0+.1,'unstarted encounter shifts after braking in comparison mode');
+}
 if (failed) { console.log(`${failed} failed`); process.exit(1); } else console.log('all passed');

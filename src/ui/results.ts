@@ -11,17 +11,18 @@ const fmt = (x: number | null | undefined, d = 1) => (x === null || x === undefi
 export function eventSummary(e: EventResult): { label: string; value: string; tone?: 'bad' | 'good' }[] {
   const rows: { label: string; value: string; tone?: 'bad' | 'good' }[] = [];
   rows.push({ label: '救急車の接近方向', value: DIRECTION_LABEL[e.dir] });
+  const relative = (t: number) => !e.passOccurred ? `${fmt(t-e.tStart)} 秒（出現から）` : t <= e.tCenter ? `${fmt(e.tCenter-t)} 秒前` : `通過の ${fmt(t-e.tCenter)} 秒後`;
   rows.push({
-    label: '聞こえ始め（推定）',
-    value: e.tDetect === null ? '最後まで騒音に埋もれていた' : `${fmt(e.tCenter - e.tDetect)} 秒前`,
+    label: '検知候補（推定）',
+    value: e.tDetect === null ? 'モデルの検知条件に未到達' : relative(e.tDetect),
     tone: e.tDetect === null ? 'bad' : undefined,
   });
   rows.push({
     label: '最初のブレーキ',
-    value: e.tBrake === null ? '操作なし' : `${e.tBrake <= e.tCenter ? `${fmt(e.tCenter - e.tBrake)} 秒前` : `通過の ${fmt(e.tBrake - e.tCenter)} 秒後`}（救急車まで ${fmt(e.distAtBrake, 0)} m）`,
+    value: e.tBrake === null ? (e.preBraking ? '出現前から制動中' : '新規操作なし') : `${relative(e.tBrake)}（救急車まで ${fmt(e.distAtBrake, 0)} m）`,
     tone: e.tBrake === null ? 'bad' : undefined,
   });
-  if (e.tBrake !== null && e.tDetect !== null) rows.push({ label: '聞こえ始めからブレーキまで', value: `${fmt(e.tBrake - e.tDetect)} 秒` });
+  if (e.tBrake !== null && e.tDetect !== null) rows.push({ label: '推定検知候補と操作の時間差', value: `${fmt(e.tBrake - e.tDetect)} 秒` });
   if (e.condAtBrake) rows.push({ label: 'ブレーキ時の道路', value: `片側${e.condAtBrake.lanes}車線・${ENV_LABEL[e.condAtBrake.env]}` });
   if (e.stopMargin !== null) {
     const v = e.speedAtPass ?? 0;
@@ -33,13 +34,14 @@ export function eventSummary(e: EventResult): { label: string; value: string; to
       tone: stopped && e.stopMargin >= 0 && !e.contact ? 'good' : 'bad',
     });
   } else if (e.speedAtPass !== null) rows.push({ label: e.dir === 'behind' ? '追い越されたときの速度' : 'すれ違ったときの速度', value: `${fmt(e.speedAtPass, 0)} km/h` });
+  if (!e.passOccurred) rows.push({label:'通過',value:'記録中に通過を確認できず'});
   if (e.contact) rows.push({ label: '接触', value: 'あり（軌跡が重なった）', tone: 'bad' });
   return rows;
 }
 
 /** 聞こえにくかった理由を、数値から短く説明する */
 export function explain(log: RunLog, e: EventResult): string {
-  const win = log.frames.filter((f) => f.t >= e.tStart && f.t <= e.tCenter && f.path);
+  const win = log.frames.filter((f) => f.ambIdx === e.index && f.path && Number.isFinite(f.siren) && (!e.passOccurred || f.t <= e.tCenter));
   if (win.length === 0) return '';
   const ref = e.tBrake ?? e.tDetect ?? e.tCenter;
   const before = win.filter((f) => f.t <= ref);
@@ -65,9 +67,10 @@ export function drawGraph(cv: HTMLCanvasElement, log: RunLog, e: EventResult, co
   cv.width = W * dpr; cv.height = H * dpr;
   const g = cv.getContext('2d')!; g.scale(dpr, dpr);
   const pad = { l: 42, r: 10, t: 14, b: 40 };
-  const t0 = e.tStart, t1 = Math.min(e.tCenter + 4, log.frames[log.frames.length - 1].t);
+  const t0 = e.tStart, t1 = Math.min(e.tEnd, log.frames[log.frames.length - 1].t);
   const frames = log.frames.filter((f) => f.t >= t0 && f.t <= t1);
-  const lo = 20, hi = 80;
+  const values = [...frames, ...(compare?.frames.filter(f=>f.t>=t0&&f.t<=t1) ?? [])].flatMap(f=>[f.siren,f.noiseBand,f.noiseBand+HEARING.detectSnr.value]).filter(Number.isFinite);
+  const lo = Math.min(20, Math.floor(Math.min(...values,20)/10)*10), hi = Math.max(80,Math.ceil(Math.max(...values,80)/10)*10);
   const X = (t: number) => pad.l + ((t - t0) / (t1 - t0)) * (W - pad.l - pad.r);
   const Y = (db: number) => pad.t + (1 - (Math.max(lo, Math.min(hi, db)) - lo) / (hi - lo)) * (H - pad.t - pad.b - 18);
   const txt = css('--text'), muted = css('--muted'), grid = css('--grid');
@@ -91,7 +94,11 @@ export function drawGraph(cv: HTMLCanvasElement, log: RunLog, e: EventResult, co
   };
   line(frames, (f) => f.noiseBand, muted, 2);
   line(frames, (f) => f.noiseBand + HEARING.detectSnr.value, muted, 1, [4, 4]);
-  if (compare) line(compare.frames.filter((f) => f.t >= t0 && f.t <= t1), (f) => f.siren, css('--accent2'), 2, [6, 3]);
+  if (compare) {
+    const cf = compare.frames.filter(f => f.t >= t0 && f.t <= t1);
+    line(cf, f => f.siren, css('--accent2'), 2, [6,3]);
+    line(cf, f => f.noiseBand + HEARING.detectSnr.value, css('--accent2'), 1, [2,4]);
+  }
   line(frames, (f) => f.siren, css('--siren'), 2.5);
   // ブレーキ入力（下の帯）
   const by = H - pad.b - 14;
@@ -106,9 +113,9 @@ export function drawGraph(cv: HTMLCanvasElement, log: RunLog, e: EventResult, co
     g.fillStyle = color; const w = g.measureText(label).width;
     g.fillText(label, Math.min(W - pad.r - w, Math.max(pad.l, x - w / 2)), pad.t + 10 + row * 13);
   };
-  mark(e.tDetect, css('--detect'), '聞こえ始め（推定）', 0);
+  mark(e.tDetect, css('--detect'), '検知候補（推定）', 0);
   mark(e.tBrake, css('--brake'), 'ブレーキ', 1);
-  mark(e.tCenter, txt, e.dir === 'left' || e.dir === 'right' ? '交差点通過' : 'すれ違い', 2);
+  if (e.passOccurred) mark(e.tCenter, txt, e.dir === 'left' || e.dir === 'right' ? '交差点通過' : e.dir === 'behind' ? '追い越し' : 'すれ違い', 2);
 }
 
 /** 俯瞰マップ。時刻 t の音の経路を色分けして描く */
@@ -199,7 +206,7 @@ export function drawMap(cv: HTMLCanvasElement, course: Course, log: RunLog, e: E
   g.fillText(`${sec >= 0 ? '+' : ''}${sec.toFixed(1)} 秒  自車 ${(f.v * 3.6).toFixed(0)} km/h  ブレーキ ${(f.brake * 100).toFixed(0)}%`, 8, 16);
   if (f.path) {
     const nr = f.path.reflections?.length ?? 0;
-    const reflShare = nr ? 10 * Math.log10(f.path.reflections.reduce((s, r) => s + 10 ** (Math.max(r.inHigh, r.inLow) / 10), 0)) - f.siren : -Infinity;
+    const reflShare = nr ? 10 * Math.log10(f.path.reflections.reduce((s, r) => s + 10 ** (Math.max(r.inHigh, r.inLow) / 10), 0)) - Math.max(f.path.inHigh,f.path.inLow) : -Infinity;
     g.fillText(`サイレン ${f.siren.toFixed(0)} dB / 騒音(同帯域) ${f.noiseBand.toFixed(0)} dB / 遮蔽 ${f.path.occlusionDb.toFixed(0)} dB`
       + (nr ? ` / 反射 ${nr}本（全体との差 ${reflShare.toFixed(0)} dB）` : ''), 8, 32);
   }

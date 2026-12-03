@@ -10,7 +10,6 @@ import { SIREN, SPEED_OF_SOUND } from '../sim/assumptions';
 import { makeNoise, analyze, aWeightDb, type NoiseKind } from '../sim/spectra';
 import type { BandFractions, NoiseLevels } from '../sim/noise';
 import { DEFAULT_FRACTIONS } from '../sim/noise';
-import { dbSum } from '../sim/acoustics';
 import type { PathResult } from '../sim/acoustics';
 import type { Surface } from '../sim/types';
 import { Music } from './music';
@@ -27,9 +26,9 @@ export class AudioEngine {
   master: GainNode;
   private sirenGateH: GainNode; private sirenGateL: GainNode;
   private sirenSpH: GainNode; private sirenSpL: GainNode;
-  private delay: DelayNode; private sirenLp: BiquadFilterNode; private panner: PannerNode;
+  private delay: DelayNode; private delayL: DelayNode; private sirenLp: BiquadFilterNode; private panner: PannerNode;
   /** いちばん強い壁の反射音（別の遅延・方向で鳴らす） */
-  private echoSpH: GainNode; private echoSpL: GainNode; private echoDelay: DelayNode; private echoLp: BiquadFilterNode; private echoPanner: PannerNode;
+  private echoSpH: GainNode; private echoSpL: GainNode; private echoDelay: DelayNode; private echoDelayL: DelayNode; private echoLp: BiquadFilterNode; private echoPanner: PannerNode;
   private echoLen = NaN;
   private oscH: OscillatorNode; private oscL: OscillatorNode;
   private gateScheduledUntil = 0; private gateHigh = true; private sirenOn = false;
@@ -37,13 +36,17 @@ export class AudioEngine {
   private engOsc: OscillatorNode; private engOsc2: OscillatorNode; private engGain: GainNode; private engLp: BiquadFilterNode;
   private motOsc: OscillatorNode; private motGain: GainNode;
   private music: Music;
-  fractions: BandFractions = { ...DEFAULT_FRACTIONS };
+  fractions: BandFractions = { ...DEFAULT_FRACTIONS, profiles: {} };
+  private noiseProfiles: Partial<Record<NoiseKind, number[]>> = {};
+  private noiseFractions: Partial<Record<NoiseKind, number>> = {};
   private started = false;
   private limiter: DynamicsCompressorNode;
+  private sirenBus: GainNode; private noiseBus: GainNode;
+  private monitors: { name: string; node: AnalyserNode; buffer: Float32Array<ArrayBuffer> }[] = [];
   /** 騒音ループの A特性 RMS（線形）。RMS=1 に正規化した波形を A特性で聞いたときの値 */
   private noiseARms: Partial<Record<NoiseKind, number>> = {};
   /** エンジン音: 点火周波数ごとの A特性 RMS と帯域割合（起動時に実測） */
-  private engCal: { f: number; aRms: number; band: number }[] = [];
+  private engCal: { f: number; aRms: number; band: number; bands: number[] }[] = [];
   /** 起動時に測った値（結果の確認用） */
   calibration: Record<string, { aRelDb: number; bandFractionDb: number }> = {};
 
@@ -57,6 +60,17 @@ export class AudioEngine {
     limiter.attack.value = 0.003; limiter.release.value = 0.1;
     this.master = ctx.createGain(); this.master.gain.value = 0;
     this.master.connect(limiter).connect(ctx.destination);
+    this.sirenBus = new GainNode(ctx, { channelCount: 2, channelCountMode: 'explicit' });
+    this.noiseBus = new GainNode(ctx, { channelCount: 2, channelCountMode: 'explicit' });
+    this.sirenBus.connect(this.master); this.noiseBus.connect(this.master);
+    for (const [name, bus] of [['siren', this.sirenBus], ['noise', this.noiseBus]] as const) {
+      const split = ctx.createChannelSplitter(2); bus.connect(split);
+      for (let i = 0; i < 2; i++) {
+        const node = ctx.createAnalyser(); node.fftSize = 2048;
+        split.connect(node, i);
+        this.monitors.push({ name: name + (i ? 'Right' : 'Left'), node, buffer: new Float32Array(node.fftSize) });
+      }
+    }
 
     // サイレン
     const h = SIREN.harmonics.value;
@@ -70,40 +84,40 @@ export class AudioEngine {
     this.sirenSpH = ctx.createGain(); this.sirenSpH.gain.value = 0;
     this.sirenSpL = ctx.createGain(); this.sirenSpL.gain.value = 0;
     const norm = ctx.createGain(); norm.gain.value = 1 / hNorm; // 波形全体の RMS を 1 にする（計算した dB がそのままの大きさになる）
-    this.delay = ctx.createDelay(5);
+    this.delay = ctx.createDelay(5); this.delayL = ctx.createDelay(5);
     this.sirenLp = ctx.createBiquadFilter(); this.sirenLp.type = 'lowpass'; this.sirenLp.frequency.value = 4000;
     this.panner = new PannerNode(ctx, { panningModel: 'HRTF', distanceModel: 'linear', rolloffFactor: 0, refDistance: 1, maxDistance: 1e4 });
-    this.oscH.connect(this.sirenGateH).connect(this.sirenSpH).connect(norm);
-    this.oscL.connect(this.sirenGateL).connect(this.sirenSpL).connect(norm);
-    norm.connect(this.delay).connect(this.sirenLp).connect(this.panner).connect(this.master);
+    this.oscH.connect(this.sirenGateH).connect(this.delay).connect(this.sirenSpH).connect(norm);
+    this.oscL.connect(this.sirenGateL).connect(this.delayL).connect(this.sirenSpL).connect(norm);
+    norm.connect(this.sirenLp).connect(this.panner).connect(this.sirenBus);
     // 反射音のチェーン（同じ発振器・同じピーポーの切り替えを共有し、経路長と方向だけが違う）
     this.echoSpH = ctx.createGain(); this.echoSpH.gain.value = 0;
     this.echoSpL = ctx.createGain(); this.echoSpL.gain.value = 0;
     const normE = ctx.createGain(); normE.gain.value = 1 / hNorm;
-    this.echoDelay = ctx.createDelay(5);
+    this.echoDelay = ctx.createDelay(5); this.echoDelayL = ctx.createDelay(5);
     this.echoLp = ctx.createBiquadFilter(); this.echoLp.type = 'lowpass'; this.echoLp.frequency.value = 4000;
     this.echoPanner = new PannerNode(ctx, { panningModel: 'HRTF', distanceModel: 'linear', rolloffFactor: 0, refDistance: 1, maxDistance: 1e4 });
-    this.sirenGateH.connect(this.echoSpH).connect(normE);
-    this.sirenGateL.connect(this.echoSpL).connect(normE);
-    normE.connect(this.echoDelay).connect(this.echoLp).connect(this.echoPanner).connect(this.master);
+    this.sirenGateH.connect(this.echoDelay).connect(this.echoSpH).connect(normE);
+    this.sirenGateL.connect(this.echoDelayL).connect(this.echoSpL).connect(normE);
+    normE.connect(this.echoLp).connect(this.echoPanner).connect(this.sirenBus);
 
     // エンジン（点火周波数ののこぎり波＋半分の周波数）
     const eng = engineChain(ctx);
     this.engOsc = eng.o1; this.engOsc2 = eng.o2; this.engLp = eng.lp;
     this.engGain = ctx.createGain(); this.engGain.gain.value = 0;
-    this.engLp.connect(this.engGain).connect(this.master);
+    this.engLp.connect(this.engGain).connect(this.noiseBus);
     // モーター音
     this.motOsc = ctx.createOscillator(); this.motOsc.type = 'sine';
     this.motGain = ctx.createGain(); this.motGain.gain.value = 0;
-    this.motOsc.connect(this.motGain).connect(this.master);
+    this.motOsc.connect(this.motGain).connect(this.noiseBus);
 
-    this.music = new Music(ctx, this.master);
+    this.music = new Music(ctx, this.noiseBus);
   }
 
   /** 騒音の波形を作ってループ再生を始める（ユーザー操作の後に呼ぶ） */
   async start(surface: Surface) {
     if (this.ctx.state === 'suspended') await this.ctx.resume();
-    if (this.started) return;
+    if (this.started) { this.selectRoad(surface); return; }
     this.started = true;
     const sr = this.ctx.sampleRate;
     const kinds: NoiseKind[] = ['road', 'roadRough', 'wind', 'ac', 'rain'];
@@ -113,9 +127,12 @@ export class AudioEngine {
       buf.copyToChannel(nb.data as Float32Array<ArrayBuffer>, 0);
       const src = this.ctx.createBufferSource(); src.buffer = buf; src.loop = true;
       const gain = this.ctx.createGain(); gain.gain.value = 0;
-      src.connect(gain).connect(this.master); src.start();
+      src.connect(gain).connect(this.noiseBus); src.start();
       this.noise[k] = { src, gain };
       this.noiseARms[k] = Math.pow(10, nb.aRelDb / 20);
+      this.noiseProfiles[k] = nb.bands;
+      this.noiseFractions[k] = nb.bandFractionDb;
+      if (k === 'wind' || k === 'ac' || k === 'rain') this.fractions.profiles![k] = nb.bands;
       this.calibration[k] = { aRelDb: nb.aRelDb, bandFractionDb: nb.bandFractionDb };
       if (k === 'road' && surface !== 'rough') this.fractions.road = nb.bandFractionDb;
       if (k === 'roadRough' && surface === 'rough') this.fractions.road = nb.bandFractionDb;
@@ -125,6 +142,13 @@ export class AudioEngine {
     }
     this.oscH.start(); this.oscL.start(); this.engOsc.start(); this.engOsc2.start(); this.motOsc.start();
     await this.calibrate();
+    this.selectRoad(surface);
+  }
+
+  private selectRoad(surface: Surface) {
+    const k = surface === 'rough' ? 'roadRough' : 'road';
+    if (this.noiseProfiles[k]) this.fractions.profiles!.road = this.noiseProfiles[k];
+    if (this.noiseFractions[k] !== undefined) this.fractions.road = this.noiseFractions[k]!;
   }
 
   /** エンジン音と音楽を OfflineAudioContext で鳴らして、A特性 RMS と帯域割合を測る */
@@ -132,7 +156,7 @@ export class AudioEngine {
     const sr = this.ctx.sampleRate;
     try {
       // エンジン: 点火周波数ごとに 0.4 秒ずつ
-      const fs = [15, 25, 40, 60, 85, 120, 170];
+      const fs = [15, 25, 40, 60, 85, 120, 170, 210];
       const seg = 0.4;
       const off = new OfflineAudioContext(1, Math.ceil(sr * seg * fs.length), sr);
       const ch = engineChain(off);
@@ -145,10 +169,11 @@ export class AudioEngine {
       const buf = (await off.startRendering()).getChannelData(0);
       this.engCal = fs.map((f, i) => {
         const a = analyze(buf.subarray(Math.floor((i * seg + 0.05) * sr), Math.floor((i + 1) * seg * sr)), sr);
-        return { f, aRms: Math.pow(10, (a.rmsDb + a.aRelDb) / 20), band: a.bandFractionDb };
+        return { f, aRms: Math.pow(10, (a.rmsDb + a.aRelDb) / 20), band: a.bandFractionDb, bands: a.bands };
       });
       const cruise = this.engCal[3];
       this.fractions.engine = cruise.band;
+      this.fractions.engineBands = this.engCal.map(({ f, bands }) => ({ f, bands }));
       this.calibration.engine = { aRelDb: 20 * Math.log10(cruise.aRms), bandFractionDb: cruise.band };
       // 音楽: 6 秒
       const off2 = new OfflineAudioContext(1, Math.ceil(sr * 6), sr);
@@ -158,6 +183,7 @@ export class AudioEngine {
       const ma = analyze(mb, sr, Math.floor(sr * 0.2));
       this.music.aRms = Math.pow(10, (ma.rmsDb + ma.aRelDb) / 20);
       this.fractions.music = ma.bandFractionDb;
+      this.fractions.profiles!.music = ma.bands;
       this.calibration.music = { aRelDb: ma.rmsDb + ma.aRelDb, bandFractionDb: ma.bandFractionDb };
     } catch (e) {
       console.warn('calibration failed, using defaults', e);
@@ -177,6 +203,24 @@ export class AudioEngine {
 
   /** リミッターが音を下げている量 [dB]（0 なら効いていない） */
   get limiterReduction() { return this.limiter.reduction; }
+
+  /** Digital RMS at the output of the spatial renderer, before master gain/compression.
+   * These are dBFS-like relative levels, NOT calibrated ear SPL. */
+  measurePlayback(frequency: number) {
+    const levels: Record<string, number> = {};
+    for (const m of this.monitors) {
+      m.node.getFloatTimeDomainData(m.buffer);
+      const measured = analyze(m.buffer, this.ctx.sampleRate, 0, [frequency,770,960]);
+      levels[m.name + 'RmsDbfs'] = measured.rmsDb;
+      levels[m.name + 'ADbfs'] = measured.rmsDb + measured.aRelDb;
+      for (const [i, label] of ['EffectiveBand','770Band','960Band'].entries()) {
+        levels[m.name + label + 'Dbfs'] = measured.rmsDb + measured.aRelDb + measured.bands[i];
+      }
+    }
+    return { audioTime: this.ctx.currentTime, sampleRate: this.ctx.sampleRate, windowSeconds:2048/this.ctx.sampleRate, frequency, limiterReduction: this.limiterReduction, ...levels,
+      leftBandSnr:levels.sirenLeftEffectiveBandDbfs-levels.noiseLeftEffectiveBandDbfs,
+      rightBandSnr:levels.sirenRightEffectiveBandDbfs-levels.noiseRightEffectiveBandDbfs };
+  }
 
   setVolumeDb(db: number) {
     setT(this.master.gain, Math.pow(10, db / 20), this.ctx.currentTime, 0.05);
@@ -199,7 +243,7 @@ export class AudioEngine {
       setT(this.engGain.gain, amp(n.engine) / this.engineARms(f), t, 0.15);
     } else setT(this.engGain.gain, 0, t, 0.2);
     // モーター音（正弦波 RMS 0.707、A特性の重みは周波数から計算）
-    const mf = this.motOsc.frequency.value;
+    const mf = n.motorFrequency;
     if (n.motor > -150) setT(this.motGain.gain, amp(n.motor) / (0.707 * Math.pow(10, aWeightDb(Math.max(mf, 50)) / 20)), t, TC);
     else setT(this.motGain.gain, 0, t, TC);
     this.music.set(musicOn ? amp(n.music) : 0);
@@ -210,13 +254,24 @@ export class AudioEngine {
   }
 
   /** サイレンの開始。ピー・ポーの切り替えを先まで予約していく */
-  sirenStart(path: PathResult) {
+  sirenStart(path: PathResult, elapsed = 0) {
     if (this.sirenOn) return;
     this.sirenOn = true;
     const t = this.ctx.currentTime;
-    this.delay.delayTime.cancelScheduledValues(t);
-    this.delay.delayTime.setValueAtTime(fin(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), 0.1), t);
-    this.gateScheduledUntil = t + 0.02; this.gateHigh = true;
+    for (const node of [this.delay, this.delayL]) {
+      node.delayTime.cancelScheduledValues(t);
+      node.delayTime.setValueAtTime(fin(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), 0.1), t);
+    }
+    for (const node of [this.echoDelay, this.echoDelayL]) {
+      node.delayTime.cancelScheduledValues(t);
+      node.delayTime.setValueAtTime(fin(Math.min(4.9, (path.reflections[0]?.pathLength ?? path.pathLength) / SPEED_OF_SOUND), 0.1), t);
+    }
+    const d = SIREN.toneDuration.value;
+    const e = Math.max(0, elapsed), high = Math.floor(e / d) % 2 === 0;
+    this.sirenGateH.gain.cancelScheduledValues(t); this.sirenGateL.gain.cancelScheduledValues(t);
+    this.sirenGateH.gain.setValueAtTime(high ? 1 : 0, t);
+    this.sirenGateL.gain.setValueAtTime(high ? 0 : 1, t);
+    this.gateScheduledUntil = t + d - e % d; this.gateHigh = !high;
     this.scheduleGates();
   }
 
@@ -244,16 +299,15 @@ export class AudioEngine {
   }
 
   /** 毎フレーム: 経路の計算結果をサイレンに反映 */
-  updateSiren(path: PathResult, frameDt: number) {
-    if (!this.sirenOn) this.sirenStart(path);
+  updateSiren(path: PathResult, frameDt: number, elapsed = 0) {
+    if (!this.sirenOn) this.sirenStart(path, elapsed);
     this.scheduleGates();
     const t = this.ctx.currentTime;
     // 主経路（直接音・回折音＋地面反射）と、2番目以降の反射はまとめて主経路のチェーンで鳴らす。
     // いちばん強い反射だけ、別の遅延と方向で鳴らす（ドップラーの量や来る方向が違うのが聞こえる）
     const echo = path.reflections[0];
-    const rest = path.reflections.slice(1);
-    const mainH = dbSum(path.mainInHigh, ...rest.map((r) => r.inHigh));
-    const mainL = dbSum(path.mainInLow, ...rest.map((r) => r.inLow));
+    const mainH = path.renderMainInHigh;
+    const mainL = path.renderMainInLow;
     setT(this.sirenSpH.gain, amp(mainH), t, TC);
     setT(this.sirenSpL.gain, amp(mainL), t, TC);
     if (echo) {
@@ -261,12 +315,14 @@ export class AudioEngine {
       if (!(Math.abs(echo.pathLength - this.echoLen) < 1.5)) {
         // 別の壁に切り替わった: いったん音を絞ってから遅延を跳ばす（ぷつっという音を出さない）
         for (const g of [this.echoSpH.gain, this.echoSpL.gain]) { g.cancelScheduledValues(t); g.setTargetAtTime(0, t, 0.005); }
-        this.echoDelay.delayTime.cancelScheduledValues(t);
-        this.echoDelay.delayTime.setValueAtTime(d, t + 0.03);
+        for (const node of [this.echoDelay, this.echoDelayL]) {
+          node.delayTime.cancelScheduledValues(t);
+          node.delayTime.setValueAtTime(d, t + 0.03);
+        }
         this.echoSpH.gain.setTargetAtTime(fin(amp(echo.inHigh)), t + 0.03, TC);
         this.echoSpL.gain.setTargetAtTime(fin(amp(echo.inLow)), t + 0.03, TC);
       } else {
-        this.echoDelay.delayTime.linearRampToValueAtTime(d, t + Math.max(frameDt, 0.01));
+        for (const node of [this.echoDelay, this.echoDelayL]) node.delayTime.linearRampToValueAtTime(d, t + Math.max(frameDt, 0.01));
         setT(this.echoSpH.gain, amp(echo.inHigh), t, TC);
         setT(this.echoSpL.gain, amp(echo.inLow), t, TC);
       }
@@ -279,7 +335,7 @@ export class AudioEngine {
       this.echoLen = NaN;
     }
     // 距離に応じて遅延を連続的に変える → ドップラー効果が自然に生じる
-    this.delay.delayTime.linearRampToValueAtTime(fin(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), 0.1), t + Math.max(frameDt, 0.01));
+    for (const node of [this.delay, this.delayL]) node.delayTime.linearRampToValueAtTime(fin(Math.min(4.9, path.pathLength / SPEED_OF_SOUND), 0.1), t + Math.max(frameDt, 0.01));
     // 回折・遮音が大きいほど倍音（高い成分）が削られる（仮定）。基本波（960/770Hz）は削らないよう下限 2200Hz
     const fc = Math.max(2200, Math.min(9000, 9000 * Math.pow(10, -(path.occlusionDb * 0.9 + (path.tlDb - 20) * 0.6) / 40)));
     setT(this.sirenLp.frequency, fin(fc, 4000), t, TC);
